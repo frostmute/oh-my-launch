@@ -1,0 +1,655 @@
+#!/usr/bin/env python3
+"""Local, JSON-in/JSON-out desktop-entry management; never executes entries."""
+import base64
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import stat
+import subprocess
+import sys
+import tempfile
+
+
+class Conflict(Exception):
+    pass
+
+
+def digest(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def safe_dir(path, create=False):
+    path = Path(os.path.abspath(path))
+    current = Path('/')
+    for part in path.parts[1:]:
+        current /= part
+        try:
+            mode = current.lstat().st_mode
+        except FileNotFoundError:
+            if not create:
+                raise
+            try:
+                current.mkdir(mode=0o700)
+            except FileExistsError:
+                pass
+            mode = current.lstat().st_mode
+        if not stat.S_ISDIR(mode):
+            raise Conflict('Unsafe directory: ' + str(current))
+    return path
+
+
+def read_file(path):
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise Conflict('Not a regular file: ' + str(path))
+        with os.fdopen(fd, 'rb', closefd=False) as f:
+            data = f.read(4 * 1024 * 1024 + 1)
+        if len(data) > 4 * 1024 * 1024:
+            raise Conflict('Desktop file exceeds size limit')
+        return data
+    finally:
+        os.close(fd)
+
+
+def open_dir(path, create=False):
+    """Pin each component without following symlinks while walking from root."""
+    path = Path(os.path.abspath(path))
+    fd = os.open('/', os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    try:
+        for component in path.parts[1:]:
+            try:
+                child = os.open(component, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=fd)
+            except FileNotFoundError:
+                if not create:
+                    raise
+                try:
+                    os.mkdir(component, 0o700, dir_fd=fd)
+                except FileExistsError:
+                    pass
+                child = os.open(component, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=fd)
+            os.close(fd)
+            fd = child
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def read_at(fd, name):
+    file_fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=fd)
+    try:
+        if not stat.S_ISREG(os.fstat(file_fd).st_mode):
+            raise Conflict('Not a regular file: ' + name)
+        with os.fdopen(file_fd, 'rb', closefd=False) as f:
+            data = f.read(4 * 1024 * 1024 + 1)
+        if len(data) > 4 * 1024 * 1024:
+            raise Conflict('File exceeds size limit')
+        return data
+    finally:
+        os.close(file_fd)
+
+
+def maybe_read_at(fd, name):
+    try:
+        return read_at(fd, name)
+    except FileNotFoundError:
+        return None
+
+
+def atomic(path, data, expected=None):
+    # Open each directory component without following symlinks. New files use
+    # link(2) so a competing creator cannot be overwritten.
+    parent_fd = open_dir(path.parent, True)
+    temp = '.oh-my-launch-' + secrets.token_hex(16)
+    made = False
+    try:
+        if maybe_read_at(parent_fd, path.name) != expected:
+            raise Conflict('File changed since it was read: ' + str(path))
+        fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=parent_fd)
+        made = True
+        with os.fdopen(fd, 'wb') as f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        if maybe_read_at(parent_fd, path.name) != expected:
+            raise Conflict('File changed during write: ' + str(path))
+        if expected is None:
+            try:
+                os.link(temp, path.name, src_dir_fd=parent_fd, dst_dir_fd=parent_fd, follow_symlinks=False)
+            except FileExistsError:
+                raise Conflict('Destination appeared during write: ' + str(path))
+            os.unlink(temp, dir_fd=parent_fd)
+        else:
+            os.replace(temp, path.name, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
+        made = False
+        os.fsync(parent_fd)
+    finally:
+        if made:
+            os.unlink(temp, dir_fd=parent_fd)
+        os.close(parent_fd)
+
+
+def xdg():
+    home = Path(os.environ.get('HOME', str(Path.home())))
+    data = Path(os.environ.get('XDG_DATA_HOME') or home / '.local/share')
+    dirs = [data] + [Path(p) for p in (os.environ.get('XDG_DATA_DIRS') or '/usr/local/share:/usr/share').split(':') if p]
+    state = Path(os.environ.get('XDG_STATE_HOME') or home / '.local/state') / 'oh-my-launch'
+    return data / 'applications', dirs, state
+
+
+def parse(data):
+    text = data.decode('utf-8')
+    group = None
+    values = {}
+    for line in text.splitlines():
+        stripped = line.strip()
+        if stripped.startswith('[') and stripped.endswith(']'):
+            group = stripped[1:-1]
+        elif group == 'Desktop Entry' and '=' in line and not stripped.startswith('#'):
+            key, value = line.split('=', 1)
+            values[key] = value
+    if group is None or '[Desktop Entry]' not in text.splitlines():
+        raise Conflict('Missing Desktop Entry group')
+    return values
+
+
+def unescape(value):
+    return re.sub(r'\\([sntr\\])', lambda m: {'s':' ', 'n':'\n', 't':'\t', 'r':'\r', '\\':'\\'}[m.group(1)], value)
+
+
+def string_value(value):
+    if not isinstance(value, str) or '\x00' in value:
+        raise Conflict('Invalid text value')
+    escaped = value.replace('\\', '\\\\').replace('\n', '\\n').replace('\r', '\\r').replace('\t', '\\t')
+    if escaped.startswith(' '):
+        escaped = '\\s' + escaped[1:]
+    return escaped
+
+
+def normalize_web_url(value):
+    if not isinstance(value, str):
+        raise Conflict('URL must be a string')
+    url = value.strip()
+    if not url or any(c.isspace() or ord(c) < 32 or ord(c) == 127 for c in url):
+        raise Conflict('Web URL must not be empty or contain whitespace')
+    if not re.match(r'^[A-Za-z][A-Za-z0-9+.-]*:', url):
+        url = 'https://' + url
+    if not re.match(r'^https?://', url, re.IGNORECASE):
+        raise Conflict('Web URL must use http or https')
+    return url
+
+
+def require_target(value, label):
+    if not isinstance(value, str) or not value or any(c in value for c in '\x00\n\r'):
+        raise Conflict(label + ' is required and must be a single-line string')
+    return value
+
+
+def edit_text(data, fields):
+    allowed = {'Name', 'Icon', 'Exec', 'Path', 'Terminal', 'Hidden', 'NoDisplay', 'Comment'}
+    if not isinstance(fields, dict) or not fields or not set(fields) <= allowed:
+        raise Conflict('Unsupported or empty fields')
+    parse(data)
+    lines = data.decode('utf-8').splitlines(keepends=True)
+    group = None
+    found = set()
+    result = []
+    for line in lines:
+        raw = line.rstrip('\r\n')
+        if raw.startswith('[') and raw.endswith(']'):
+            if group == 'Desktop Entry':
+                for key in fields.keys() - found:
+                    if fields[key] is not None:
+                        result.append(key + '=' + fields[key] + '\n')
+                found.update(fields)
+            group = raw[1:-1]
+        key = raw.split('=', 1)[0] if '=' in raw else None
+        if group == 'Desktop Entry' and key in fields:
+            if key not in found:
+                if fields[key] is not None:
+                    result.append(key + '=' + fields[key] + '\n')
+                found.add(key)
+        else:
+            result.append(line)
+    if group == 'Desktop Entry':
+        if result and not result[-1].endswith(('\n', '\r')):
+            result[-1] += '\n'
+        for key in fields.keys() - found:
+            if fields[key] is not None:
+                result.append(key + '=' + fields[key] + '\n')
+    return ''.join(result).encode('utf-8')
+
+
+def valid_id(value):
+    if not isinstance(value, str) or not re.fullmatch(r'[A-Za-z0-9_.-]+\.desktop', value) or value.startswith('.'):
+        raise Conflict('Invalid desktop ID')
+    return value
+
+
+def visibility(values, ident):
+    reasons = []
+    if values.get('Hidden', '').lower() == 'true':
+        reasons.append('Hidden=true')
+    if values.get('NoDisplay', '').lower() == 'true':
+        reasons.append('NoDisplay=true')
+    desktops = set(filter(None, os.environ.get('XDG_CURRENT_DESKTOP', '').split(':')))
+    only = set(filter(None, values.get('OnlyShowIn', '').split(';')))
+    exclude = set(filter(None, values.get('NotShowIn', '').split(';')))
+    if only and not only.intersection(desktops):
+        reasons.append('OnlyShowIn excludes current desktop')
+    if exclude.intersection(desktops):
+        reasons.append('NotShowIn excludes current desktop')
+    hide_file = Path(os.environ.get('OMARCHY_PATH', '/usr/share/omarchy')) / 'default/omarchy/launcher.hides'
+    try:
+        hides = read_file(hide_file).decode('utf-8').splitlines()
+        if ident.removesuffix('.desktop') in {line.strip().removesuffix('.desktop') for line in hides}:
+            reasons.append('Omarchy launcher hide list')
+    except (OSError, UnicodeError, Conflict):
+        pass
+    return reasons
+
+
+def discover():
+    user, dirs, state = xdg()
+    entries = {}
+    for index, base in enumerate(dirs):
+        appdir = base / 'applications'
+        if not appdir.exists():
+            continue
+        try:
+            safe_dir(appdir)
+        except (OSError, Conflict):
+            continue
+        candidates = []
+        for root, subdirs, files in os.walk(appdir, followlinks=False):
+            subdirs[:] = sorted(d for d in subdirs if not (Path(root) / d).is_symlink())
+            for name in sorted(files):
+                if name.endswith('.desktop'):
+                    path = Path(root) / name
+                    ident = str(path.relative_to(appdir)).replace('/', '-')
+                    candidates.append((ident, path))
+        for ident, path in sorted(candidates):
+            try:
+                data = read_file(path)
+            except (OSError, Conflict):
+                continue
+            error = ''
+            try:
+                values = parse(data)
+            except (UnicodeError, Conflict) as exc:
+                values = {}
+                error = str(exc)
+            record = {'id': ident, 'path': str(path), 'source': 'user' if index == 0 else 'system',
+                      'name': unescape(values.get('Name', ident)), 'icon': unescape(values.get('Icon', '')),
+                      'comment': unescape(values.get('Comment', '')),
+                      'exec': values.get('Exec', ''), 'type': values.get('Type', ''),
+                      'hidden': values.get('Hidden', '').lower() == 'true',
+                      'noDisplay': values.get('NoDisplay', '').lower() == 'true',
+                      'onlyShowIn': values.get('OnlyShowIn', ''), 'notShowIn': values.get('NotShowIn', ''),
+                      'terminal': values.get('Terminal', '').lower() == 'true', 'workingDirectory': unescape(values.get('Path', '')),
+                      'token': digest(str(path).encode() + b'\0' + data), 'lower': [], 'ambiguous': False, '_rank': index,
+                      'overridePath': str(path if index == 0 else user / ident), 'error': error,
+                      'visibilityReasons': visibility(values, ident),
+                      'provenance': 'browser-managed' if index == 0 and (ident.startswith('chrome-') or any(k.startswith('X-Google-Chrome') for k in values)) else ('user' if index == 0 else 'system')}
+            if ident in entries:
+                entries[ident]['lower'].append(str(path))
+                if entries[ident]['_rank'] == index:
+                    entries[ident]['ambiguous'] = True
+            else:
+                entries[ident] = record
+    for entry in entries.values():
+        del entry['_rank']
+    return entries
+
+
+def state_path(ident):
+    return xdg()[2] / (hashlib.sha256(ident.encode()).hexdigest() + '.json')
+
+
+def state_read(ident):
+    try:
+        record = json.loads(read_file(state_path(ident)))
+    except FileNotFoundError:
+        return None
+    if not record.get('pending'):
+        return record
+    # A journal survives termination on either side of the target update.
+    # Do not guess when another writer changed the file in the meantime.
+    target = Path(record['target'])
+    parent_fd = open_dir(target.parent, False)
+    try:
+        current = maybe_read_at(parent_fd, target.name)
+    finally:
+        os.close(parent_fd)
+    current_hash = digest(current) if current is not None else None
+    if current_hash == record['before']:
+        return record['prior']
+    if current_hash == record['after']:
+        return record['next']
+    raise Conflict('Interrupted update conflicts with a later file change; recover manually')
+
+
+def state_write(ident, obj):
+    path = state_path(ident)
+    try:
+        old = read_file(path)
+    except FileNotFoundError:
+        old = None
+    atomic(path, json.dumps(obj, ensure_ascii=False).encode(), old)
+
+
+def transaction(ident, target, current, updated, prior, following):
+    """Journal both outcomes before touching the target; recovery is read-only."""
+    before = digest(current) if current is not None else None
+    after = digest(updated) if updated is not None else None
+    journal = {'pending': True, 'target': str(target), 'before': before,
+               'after': after, 'prior': prior, 'next': following}
+    state_write(ident, journal)
+    if updated is None:
+        parent_fd = open_dir(target.parent, False)
+        try:
+            if maybe_read_at(parent_fd, target.name) != current:
+                raise Conflict('File changed during removal: ' + str(target))
+            os.unlink(target.name, dir_fd=parent_fd)
+            os.fsync(parent_fd)
+        finally:
+            os.close(parent_fd)
+    else:
+        atomic(target, updated, current)
+    if following is None:
+        state_path(ident).unlink(missing_ok=True)
+    else:
+        state_write(ident, following)
+
+
+def request_entry(req):
+    ident = valid_id(req.get('id'))
+    entry = discover().get(ident)
+    if not entry:
+        raise Conflict('Desktop entry no longer exists')
+    if entry['ambiguous']:
+        raise Conflict('Multiple entries have the same desktop ID at the same priority; resolve the collision first')
+    if req.get('token') != entry['token']:
+        raise Conflict('Desktop entry changed; refresh and review it again')
+    return ident, entry
+
+
+def exec_argv(argv):
+    if not isinstance(argv, list) or not argv or not all(isinstance(x, str) and x and '\x00' not in x and '\n' not in x and '\r' not in x for x in argv):
+        raise Conflict('argv must be a non-empty list of non-empty single-line strings')
+    # Desktop Exec quoting has a second layer of backslash escaping from the
+    # desktop value syntax. Percent signs in literal arguments must be doubled.
+    def quote(s):
+        s = s.replace('%', '%%').replace('\\', '\\\\\\\\').replace('"', '\\\\"').replace('`', '\\\\`').replace('$', '\\\\$')
+        return '"' + s + '"'
+    return ' '.join(quote(x) for x in argv)
+
+
+def target_and_original(ident, entry):
+    user, _, _ = xdg()
+    if entry['source'] == 'user':
+        target = Path(entry['path'])
+    else:
+        target = user / ident
+    safe_dir(target.parent, True)
+    try:
+        original = read_file(target)
+    except FileNotFoundError:
+        original = None
+    return target, original
+
+
+def mutate(req, action):
+    ident, entry = request_entry(req)
+    target, current = target_and_original(ident, entry)
+    record = state_read(ident)
+    if record and (record['target'] != str(target) or current is None or digest(current) != record['written']):
+        raise Conflict('Plugin-managed file changed externally; recovery requires manual review')
+    source = current if current is not None else read_file(Path(entry['path']))
+    if action == 'restore':
+        if not record:
+            raise Conflict('No plugin changes to restore')
+        original = base64.b64decode(record['original']) if record['original'] is not None else None
+        transaction(ident, target, current, original, record, None)
+        return {'ok': True, 'id': ident}
+    if action == 'remove':
+        if not record or not record.get('created'):
+            raise Conflict('Only plugin-created launchers can be removed; hide this entry instead')
+        transaction(ident, target, current, None, record, None)
+        return {'ok': True, 'id': ident, 'reveals': entry['lower']}
+    if action == 'unhide':
+        fields = {'Hidden': None}
+    elif action == 'hide':
+        fields = {'Hidden': True}
+    else:
+        fields = req.get('fields')
+    if not isinstance(fields, dict):
+        raise Conflict('fields must be an object')
+    prepared = {}
+    for k, v in fields.items():
+        if v is None:
+            if k in ('Name', 'Exec'):
+                raise Conflict(k + ' cannot be empty')
+            prepared[k] = None
+        elif k in ('Icon', 'Path', 'Comment') and v == '':
+            prepared[k] = None
+        elif k == 'Name':
+            if not isinstance(v, str) or not v.strip():
+                raise Conflict('Name cannot be empty')
+            prepared[k] = string_value(v)
+        elif k == 'Exec':
+            # Raw Exec is accepted to preserve field codes when editing an existing entry;
+            # reject line injection and do not execute it during inspection.
+            if not isinstance(v, str) or not v.strip() or any(c in v for c in '\n\r\x00'):
+                raise Conflict('Invalid Exec value')
+            prepared[k] = v
+        elif k in ('Hidden', 'NoDisplay', 'Terminal'):
+            if not isinstance(v, bool):
+                raise Conflict(k + ' must be boolean')
+            prepared[k] = str(v).lower()
+        else:
+            prepared[k] = string_value(v)
+    updated = edit_text(source, prepared)
+    previous = dict(record) if record else {'id': ident, 'target': str(target), 'original': base64.b64encode(current).decode() if current is not None else None, 'created': False}
+    previous['written'] = digest(updated)
+    transaction(ident, target, current, updated, record, previous)
+    return {'ok': True, 'id': ident, 'path': str(target)}
+
+
+def create(req):
+    ident = valid_id(req.get('id'))
+    user, _, _ = xdg()
+    if ident in discover() or state_read(ident):
+        raise Conflict('Desktop ID already exists')
+    target = user / ident
+    safe_dir(user, True)
+    try:
+        read_file(target)
+    except FileNotFoundError:
+        pass
+    else:
+        raise Conflict('Destination already exists')
+    name = string_value(req.get('name'))
+    if not name:
+        raise Conflict('Name is required')
+    kind = req.get('kind', 'application')
+    if kind == 'web':
+        argv = ['xdg-open', normalize_web_url(req.get('target'))]
+    elif kind in ('file', 'folder'):
+        argv = ['xdg-open', require_target(req.get('target'), 'Target path')]
+    elif kind == 'script':
+        extra = req.get('argv', [])
+        if not isinstance(extra, list):
+            raise Conflict('argv must be a list')
+        argv = ['/bin/bash', require_target(req.get('target'), 'Script path')] + extra
+    elif kind in ('application', 'command', 'tui'):
+        argv = req.get('argv')
+    else:
+        raise Conflict('Unsupported launcher type')
+    command = exec_argv(argv)
+    lines = ['[Desktop Entry]', 'Type=Application', 'Version=1.0', 'Name=' + name, 'Exec=' + command,
+             'Terminal=' + ('true' if kind == 'tui' or req.get('terminal') is True else 'false')]
+    for field, key in [('comment', 'Comment'), ('icon', 'Icon'), ('workingDirectory', 'Path')]:
+        if req.get(field):
+            lines.append(key + '=' + string_value(req[field]))
+    data = ('\n'.join(lines) + '\n').encode()
+    record = {'id': ident, 'target': str(target), 'original': None, 'created': True, 'kind': kind, 'written': digest(data)}
+    transaction(ident, target, None, data, None, record)
+    return {'ok': True, 'id': ident, 'path': str(target)}
+
+
+def uninstall_preview(req):
+    ident, entry = request_entry(req)
+    if entry['source'] != 'system':
+        raise Conflict('Package ownership cannot be inferred from a user or browser launcher')
+    def query(args):
+        try:
+            result = subprocess.run(['pacman'] + args, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                    text=True, timeout=10, check=False, env={**os.environ, 'LC_ALL':'C'})
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            raise Conflict('Package inspection unavailable: ' + str(exc)) from exc
+        if result.returncode != 0:
+            raise Conflict('Package inspection failed: ' + result.stderr.strip()[:1000])
+        lines = result.stdout.splitlines()
+        if not lines or len(lines) > 200 or not all(re.fullmatch(r'[A-Za-z0-9@._+:-]+', line) for line in lines):
+            raise Conflict('Unexpected package manager output')
+        return lines
+    owners = query(['-Qqo', '--', entry['path']])
+    if len(owners) != 1:
+        raise Conflict('The launcher does not have exactly one package owner')
+    targets = query(['-Rp', '--print-format', '%n', '--', owners[0]])
+    if owners[0] not in targets:
+        raise Conflict('Package removal preview did not include its owner')
+    # Ownership describes a file, not proof the package corresponds to the
+    # user's intent. This is read-only and intentionally offers no execution.
+    return {'id': ident, 'path': entry['path'], 'manager': 'pacman', 'package': owners[0],
+            'removePackages': targets, 'readOnly': True}
+
+
+def uninstall(req):
+    if req.get('confirmed') is not True:
+        raise Conflict('Review and confirm the package preview before opening a terminal')
+    preview = uninstall_preview(req)
+    if req.get('package') != preview['package'] or req.get('removePackages') != preview['removePackages']:
+        raise Conflict('Package transaction changed; review the new preview')
+    # Pacman performs its own locked transaction and prompts in the terminal.
+    # Never use --noconfirm: the person must approve its actual current plan.
+    try:
+        subprocess.Popen(['omarchy-launch-tui', 'sudo', 'pacman', '-R', '--', preview['package']],
+                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                         start_new_session=True)
+    except OSError as exc:
+        raise Conflict('Could not launch the confirmation terminal: ' + str(exc)) from exc
+    return {'status': 'terminal-started', 'package': preview['package'],
+            'message': 'Review and confirm or cancel the actual transaction in the terminal.'}
+
+
+def original_icon_for(entry, record):
+    try:
+        if record and record.get('original') is not None:
+            return unescape(parse(base64.b64decode(record['original'])).get('Icon', ''))
+        if record and entry.get('lower'):
+            return unescape(parse(read_file(Path(entry['lower'][0]))).get('Icon', ''))
+    except (Conflict, OSError, UnicodeError, ValueError):
+        return ''
+    return ''
+
+
+def list_icons(req):
+    query = str(req.get('query', '') or '').strip().casefold()
+    limit = min(max(int(req.get('limit', 80) or 80), 1), 200)
+    home = Path(os.environ.get('HOME', str(Path.home())))
+    _, dirs, _ = xdg()
+    icon_dirs = [home / '.icons'] + [d / 'icons' for d in dirs]
+    if Path('/usr/share') in dirs:
+        icon_dirs.append(Path('/usr/share/pixmaps'))
+    best = {}
+    size_re = re.compile(r'/(\d+)x\d+[@/]')
+    for rank, base in enumerate(icon_dirs):
+        if not base.exists() or base.is_symlink() or not base.is_dir():
+            continue
+        is_pixmaps = base == Path('/usr/share/pixmaps')
+        for root_dir, subdirs, files in os.walk(base, followlinks=False):
+            subdirs[:] = sorted(d for d in subdirs if not (Path(root_dir) / d).is_symlink())
+            if is_pixmaps:
+                subdirs[:] = []
+            rel = str(Path(root_dir))
+            if not is_pixmaps and '/apps' not in rel and '/devices' not in rel:
+                continue
+            tier = 0 if ('/Adwaita/' in rel or '/AdwaitaLegacy/' in rel or '/hicolor/' in rel) else (2 if '/HighContrast/' in rel else 1)
+            m = size_re.search(rel + '/')
+            sz = int(m.group(1)) if m else 0
+            for fname in sorted(files):
+                if not fname.endswith(('.svg', '.png')):
+                    continue
+                full = Path(root_dir) / fname
+                if full.is_symlink():
+                    continue
+                name = fname.rsplit('.', 1)[0]
+                if query and query not in name.casefold():
+                    continue
+                is_png = 1 if fname.endswith('.png') else 0
+                score = (is_png, rank if is_png else 0, tier, -sz if is_png else 0, rank)
+                if name not in best or score < best[name][0]:
+                    best[name] = (score, str(full))
+    def sort_key(kv):
+        name = kv[0].casefold()
+        rank = 0 if not query else (0 if name == query else (1 if name.startswith(query) else 2))
+        return (rank, name)
+    items = [{'name': name, 'path': path} for name, (_, path) in sorted(best.items(), key=sort_key)[:limit]]
+    return {'icons': items}
+
+
+def main():
+    if len(sys.argv) != 2:
+        raise Conflict('Expected one action')
+    action = sys.argv[1]
+    req = json.load(sys.stdin)
+    if not isinstance(req, dict):
+        raise Conflict('Request must be an object')
+    if action == 'icons':
+        return list_icons(req)
+    if action == 'list':
+        entries = discover()
+        for ident, entry in entries.items():
+            try:
+                record = state_read(ident)
+                entry['owned'] = bool(record and record.get('target') == entry['path'] and record.get('written') == digest(read_file(Path(entry['path']))))
+                entry['managed'] = bool(record)
+                if entry['owned'] and record.get('created'):
+                    entry['provenance'] = 'plugin-created'
+                entry['originalIcon'] = original_icon_for(entry, record)
+            except (Conflict, OSError, ValueError, KeyError) as exc:
+                entry['owned'] = False
+                entry['managed'] = True
+                entry['error'] = str(exc)
+        return {'entries': sorted(entries.values(), key=lambda x: (x['name'].casefold(), x['id']))}
+    if action == 'uninstall-preview':
+        return uninstall_preview(req)
+    if action == 'uninstall':
+        return uninstall(req)
+    safe_dir(xdg()[2], True)
+    lock = xdg()[2] / 'lock'
+    fd = os.open(lock, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        if action == 'create':
+            return create(req)
+        if action in ('edit', 'hide', 'unhide', 'restore', 'remove'):
+            return mutate(req, action)
+        raise Conflict('Unknown action')
+    finally:
+        os.close(fd)
+
+
+if __name__ == '__main__':
+    try:
+        print(json.dumps(main(), ensure_ascii=False))
+    except (Conflict, OSError, ValueError, TypeError, KeyError) as exc:
+        print(json.dumps({'error': str(exc)}, ensure_ascii=False))
+        sys.exit(1)

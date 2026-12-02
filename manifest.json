@@ -1,0 +1,17 @@
+{
+  "schemaVersion": 1,
+  "id": "frostmute.oh-my-launch",
+  "name": "Oh My Launch",
+  "version": "0.1.0",
+  "author": "frostmute",
+  "description": "Customize entries in the native app launcher",
+  "kinds": ["bar-widget"],
+  "entryPoints": { "barWidget": "BarWidget.qml" },
+  "barWidget": {
+    "displayName": "Oh My Launch",
+    "description": "Manage native launcher entries",
+    "category": "Tools",
+    "allowMultiple": false,
+    "defaultSection": "right"
+  }
+}
