@@ -1,0 +1,61 @@
+#!/bin/bash
+set -euo pipefail
+
+root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+cd "$root"
+export PYTHONDONTWRITEBYTECODE=1
+
+usage() {
+  printf 'Usage: ./tests/check [all|unit|launcher|desktop-entries|launcher-types|visibility-removal|icons|shortcuts|validation|ui]\n' >&2
+}
+
+python_test() {
+  local test_file=$1
+  if [[ ! -f "tests/$test_file" ]]; then
+    printf 'Missing required test suite: tests/%s\n' "$test_file" >&2
+    return 1
+  fi
+  python3 -m unittest discover -s tests -p "$test_file"
+}
+
+validate() {
+  if ! command -v omarchy >/dev/null 2>&1; then
+    printf 'Omarchy CLI is required for plugin validation.\n' >&2
+    return 1
+  fi
+  omarchy plugin validate .
+}
+
+ui_check() {
+  validate
+  python3 - <<'PY'
+from pathlib import Path
+import re
+import sys
+
+for qml in sorted(Path(".").glob("*.qml")):
+    text = qml.read_text(encoding="utf-8")
+    for m in re.finditer(r'\bText\s*\{', text):
+        block = text[m.start():m.start() + 300]
+        if "textFormat: Text.PlainText" not in block:
+            print(f"{qml}: Text element near offset {m.start()} missing textFormat: Text.PlainText", file=sys.stderr)
+            sys.exit(1)
+PY
+  printf 'UI manifest and PlainText checks passed; live GUI/native-launcher verification is documented in docs/TESTING.md.\n' >&2
+}
+
+if (( $# > 1 )); then
+  usage
+  exit 2
+fi
+
+case "${1:-all}" in
+  all) python_test test_launcher.py; python_test test_shortcuts.py; ui_check ;;
+  unit) python_test test_launcher.py; python_test test_shortcuts.py ;;
+  launcher) python_test test_launcher.py ;;
+  desktop-entries|launcher-types|visibility-removal|icons) python_test test_launcher.py ;;
+  shortcuts) python_test test_shortcuts.py ;;
+  validation) validate ;;
+  ui) ui_check ;;
+  *) usage; exit 2 ;;
+esac
