@@ -1,6 +1,6 @@
 # Oh-My-Launch — development plan
 
-**Status:** Design approved; implementation has not started. This document is the handoff for the coding agent. Aven is not installed on this machine and is not required for this project.
+**Status:** Implementation and isolated verification complete; ready for live user acceptance testing (see [docs/TESTING.md](docs/TESTING.md)). Aven is not installed on this machine and is not required for this project.
 
 ## Goal
 
