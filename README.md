@@ -107,6 +107,12 @@ may already have removed a runtime binding, which must be restored at its source
 - **Shortcuts**: Pick a launcher, type or capture a chord, preview conflicts,
   and assign a free chord. The panel shows existing binding descriptions and
   lets you update or remove plugin-owned shortcuts.
+
+To open this panel with a keyboard shortcut, choose **Open Oh My Launch** in
+the Shortcuts tab, then capture or type a chord and select **Assign shortcut**.
+For example, try `SUPER + ALT + L` if the conflict preview shows it is free.
+Source the managed fragment as described above to keep the shortcut after a
+Hyprland restart.
 - **Keyboard**: `Escape` closes the theme icon picker, exits chord capture, returns from subviews to the entry list, or closes the panel; `ConfirmDialog` handles `Left`/`Right`/`Tab`/`Enter`/`Escape`.
 
 ---

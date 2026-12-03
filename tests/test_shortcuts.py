@@ -14,6 +14,19 @@ from backend.shortcuts import ShortcutManager, main
 
 
 class ShortcutsTest(unittest.TestCase):
+    def test_panel_shortcut_uses_shell_ipc_command(self):
+        from backend.shortcuts import _launch_command
+        self.assertEqual(_launch_command("@oh-my-launch"), "omarchy-shell frostmute.oh-my-launch toggle")
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "shortcuts.lua"
+            commands = []
+            manager = ShortcutManager(path, query=lambda: [], eval_fn=commands.append,
+                                      verify=lambda _: True)
+            result = manager.set("SUPER + ALT + L", "Open Oh My Launch", "@oh-my-launch")
+            self.assertEqual(result["status"], "saved")
+            self.assertIn("omarchy-shell frostmute.oh-my-launch toggle", commands[0])
+            self.assertIn("omarchy-shell frostmute.oh-my-launch toggle", path.read_text())
+
     def test_cli_lists_enriched_bindings_and_sourced_status(self):
         with tempfile.TemporaryDirectory() as tmp:
             cfg = Path(tmp)

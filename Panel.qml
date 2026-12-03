@@ -40,11 +40,11 @@ Panel {
       String(e.provenance || "").toLowerCase().indexOf(q) >= 0
   })
 
-  readonly property var entryOptions: entries.filter(function(e) {
+  readonly property var entryOptions: [{ value: "@oh-my-launch", label: "Open Oh My Launch" }].concat(entries.filter(function(e) {
     return !e.error
   }).map(function(e) {
     return { value: e.id, label: String(e.name || e.id) + " (" + e.id + ")" }
-  })
+  }))
 
   readonly property var ownedShortcutList: {
     var list = []
@@ -341,32 +341,38 @@ Panel {
         anchors.fill: parent
         spacing: Style.space(8)
 
-        Text {
-          textFormat: Text.PlainText
-          text: "Oh My Launch"
-          color: Commons.Color.popups.text
-          font.family: Style.font.family
-          font.pixelSize: Style.font.title
-          font.bold: true
-        }
-
-        Text {
+        Column {
           width: parent.width
-          textFormat: Text.PlainText
-          text: root.statusText
-          color: Commons.Color.popups.text
-          font.family: Style.font.family
-          font.pixelSize: Style.font.caption
-          wrapMode: Text.Wrap
+          spacing: Style.space(3)
+          Text {
+            textFormat: Text.PlainText
+            text: "Oh My Launch"
+            color: Commons.Color.popups.text
+            font.family: Style.font.family
+            font.pixelSize: Style.font.title
+            font.bold: true
+          }
+          Text {
+            width: parent.width
+            textFormat: Text.PlainText
+            text: root.statusText
+            color: Commons.Color.popups.text
+            opacity: 0.7
+            font.family: Style.font.family
+            font.pixelSize: Style.font.caption
+            wrapMode: Text.Wrap
+          }
         }
 
         Row {
           spacing: Style.space(6)
-          Button { text: "Entries"; active: root.mode === "list"; focusable: true; onClicked: { root.mode = "list"; root.selected = null; root.refresh() } }
-          Button { text: "New launcher"; active: root.mode === "create"; focusable: true; onClicked: root.openCreate() }
-          Button { text: "Shortcuts"; active: root.mode === "shortcuts"; focusable: true; onClicked: root.openShortcuts(null) }
+          Button { text: "Entries"; bordered: true; active: root.mode === "list"; focusable: true; onClicked: { root.mode = "list"; root.selected = null; root.refresh() } }
+          Button { text: "New launcher"; bordered: true; active: root.mode === "create"; focusable: true; onClicked: root.openCreate() }
+          Button { text: "Shortcuts"; bordered: true; active: root.mode === "shortcuts"; focusable: true; onClicked: root.openShortcuts(null) }
           Button { text: "Close"; focusable: true; onClicked: root.close() }
         }
+
+        PanelSeparator { width: parent.width }
 
         TextField {
           id: search
@@ -554,6 +560,10 @@ Panel {
               onChanged: function(v) {
                 value = v
                 shortcutDesktopField.text = v
+                if (v === "@oh-my-launch") {
+                  shortcutNameField.text = "Open Oh My Launch"
+                  return
+                }
                 for (var i = 0; i < root.entries.length; i++) {
                   if (root.entries[i].id === v) {
                     shortcutNameField.text = root.entries[i].name || v
@@ -563,7 +573,7 @@ Panel {
               }
             }
 
-            TextField { id: shortcutDesktopField; width: parent.width; placeholderText: "Desktop ID (example.desktop)" }
+            TextField { id: shortcutDesktopField; width: parent.width; visible: shortcutEntryPicker.value !== "@oh-my-launch"; placeholderText: "Desktop ID (example.desktop)" }
             TextField { id: shortcutNameField; width: parent.width; placeholderText: "Shortcut description" }
 
             Row {

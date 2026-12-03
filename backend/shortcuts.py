@@ -107,6 +107,8 @@ def _lua(value):
 
 
 def _launch_command(desktop_id):
+    if desktop_id == "@oh-my-launch":
+        return "omarchy-shell frostmute.oh-my-launch toggle"
     return "gtk-launch -- " + shlex.quote(desktop_id)
 
 
@@ -294,7 +296,7 @@ class ShortcutManager:
 
     def set(self, chord, name, desktop_id, replace=False, expected_conflicts=None):
         chord, mask, key = normalize(chord)
-        if not isinstance(name, str) or not name.strip() or not isinstance(desktop_id, str) or not desktop_id or "/" in desktop_id or not desktop_id.endswith(".desktop"):
+        if not isinstance(name, str) or not name.strip() or not isinstance(desktop_id, str) or not desktop_id or "/" in desktop_id or (desktop_id != "@oh-my-launch" and not desktop_id.endswith(".desktop")):
             raise ValueError("Provide a name and desktop ID")
         name = name.strip()
         _lua(name)
