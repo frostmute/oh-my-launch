@@ -4,6 +4,7 @@
   "name": "Oh My Launch",
   "version": "0.1.0",
   "author": "frostmute",
+  "license": "MIT",
   "description": "Customization tool for the native Omarchy App Launcher (not a replacement launcher)",
   "kinds": ["bar-widget"],
   "entryPoints": { "barWidget": "BarWidget.qml" },

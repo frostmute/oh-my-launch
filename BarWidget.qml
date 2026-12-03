@@ -10,8 +10,8 @@ BarWidget {
   property bool previewOpen: false
   onPreviewOpenChanged: if (previewOpen) Qt.callLater(root.open)
   readonly property bool popoutSwitchClosing: panelLoader.item ? panelLoader.item.popoutSwitchClosing : false
-  implicitWidth: button.implicitWidth
-  implicitHeight: button.implicitHeight
+  implicitWidth: root.vertical ? root.barSize : button.implicitWidth
+  implicitHeight: root.vertical ? button.implicitHeight : root.barSize
 
   function injectPanel() {
     if (!panelLoader.item) return
@@ -39,10 +39,13 @@ BarWidget {
   }
   WidgetButton {
     id: button
-    anchors.fill: parent
+    width: root.vertical ? root.barSize : implicitWidth
+    height: root.vertical ? implicitHeight : root.barSize
+    x: root.vertical ? 0 : (root.fixedEdge === "start" ? 0 : (root.fixedEdge === "end" ? root.width - width : (root.width - width) / 2))
+    y: root.vertical ? (root.fixedEdge === "start" ? 0 : (root.fixedEdge === "end" ? root.height - height : (root.height - height) / 2)) : 0
     bar: root.bar
     text: "󰀻"
-    tooltipText: "Manage launcher entries"
+    tooltipText: "Customize native app launcher entries"
     onPressed: root.opened ? root.close() : root.open()
   }
 }
