@@ -394,7 +394,7 @@ Panel {
             width: ListView.view.width
             text: String(modelData.name || modelData.id) +
               "  ·  " + String(modelData.provenance || modelData.source) +
-              (modelData.hidden || modelData.noDisplay ? "  ·  hidden" : "") +
+              ((modelData.visibilityReasons || []).length ? "  ·  hidden" : "") +
               (modelData.managed && !modelData.owned ? "  ·  conflict" : (modelData.owned ? "  ·  managed" : "")) +
               (modelData.ambiguous ? "  ·  ambiguous" : "") +
               (modelData.error ? "  ·  error" : "")
@@ -429,6 +429,7 @@ Panel {
                 (root.selected.error ? "\nError: " + root.selected.error : "") +
                 (root.selected.ambiguous ? "\nConflicting desktop IDs at the same priority; editing is disabled." : "") +
                 "\nVisibility: " + ((root.selected.visibilityReasons || []).join(", ") || "visible") +
+                (root.selected.visibilityReasons && root.selected.visibilityReasons.indexOf("Omarchy launcher hide list") >= 0 ? "\nOmarchy hides this ID." + (root.selected.visibilityReasons.length === 1 ? " Create a visible copy to add it to the menu." : " Other visibility restrictions also apply.") : "") +
                 (root.selected.lower && root.selected.lower.length ? "\nLower-priority entries: " + root.selected.lower.join(", ") : "") : ""
               color: Commons.Color.popups.text
               font.family: Style.font.family
@@ -496,6 +497,14 @@ Panel {
               Button { text: "Restore"; visible: root.mode === "detail"; enabled: root.selected && !root.selected.ambiguous && root.selected.managed && root.selected.owned; focusable: true; onClicked: { root.pendingAction = "restore"; confirm.opened = true } }
               Button { text: "Remove"; visible: root.mode === "detail"; enabled: root.selected && !root.selected.ambiguous && root.selected.owned && root.selected.provenance === "plugin-created"; focusable: true; onClicked: { root.pendingAction = "remove"; confirm.opened = true } }
               Button { text: "Shortcut"; visible: root.mode === "detail"; enabled: root.selected && !root.selected.error; focusable: true; onClicked: root.openShortcuts(root.selected) }
+            }
+
+            Button {
+              text: "Create visible copy"
+              visible: root.mode === "detail" && root.selected && (root.selected.visibilityReasons || []).length === 1 && root.selected.visibilityReasons[0] === "Omarchy launcher hide list"
+              enabled: root.selected && !root.selected.error && !root.selected.ambiguous
+              focusable: true
+              onClicked: { root.pendingAction = "copy-visible"; confirm.opened = true }
             }
 
             Row {
@@ -715,8 +724,10 @@ Panel {
           ? "Remove owned shortcut " + root.pendingShortcutChord + "?\nOnly Oh-My-Launch's handle and fragment entry will be removed."
           : root.pendingAction === "uninstall" && root.uninstallPreview
           ? "Open a terminal to remove " + root.uninstallPreview.package + "?\nPreviewed packages: " + root.uninstallPreview.removePackages.join(", ") + "\nReview the actual transaction and confirm or cancel in pacman."
-          : (root.selected ? root.pendingAction + " launcher " + root.selected.id + "?\nTarget: " + root.selected.overridePath +
+          : (root.selected ? root.pendingAction + " launcher " + root.selected.id + "?\n" +
+            (root.pendingAction === "copy-visible" ? "New desktop ID: oh-my-launch-" + root.selected.id : "Target: " + root.selected.overridePath) +
             (root.pendingAction === "restore" ? "\nThis reverts all recorded plugin changes to this entry." : "") +
+            (root.pendingAction === "copy-visible" ? "\nThis creates a separate user-owned launcher with a new ID. It will not follow future changes to the original; remove the copy to undo." : "") +
             (root.pendingAction === "remove" ? "\nThis removes only the launcher, not its application." : "") +
             (root.pendingAction === "unhide" ? "\nThis clears Hidden=true on this entry. Other rules (NoDisplay, OnlyShowIn, launcher.hides) are unchanged." : "") +
             (root.selected.lower && root.selected.lower.length && root.pendingAction === "remove" ? "\nA lower-priority launcher may become visible." : "") : "")

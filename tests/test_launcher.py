@@ -134,6 +134,37 @@ class LauncherTests(unittest.TestCase):
         self.assertNotIn('Omarchy launcher hide list', second['one.desktop']['visibilityReasons'])
         self.assertIn('Omarchy launcher hide list', second['two.desktop']['visibilityReasons'])
 
+    def test_copy_hide_list_entry_to_visible_removable_launcher(self):
+        hides = Path(self.temp.name) / 'omarchy/default/omarchy/launcher.hides'
+        hides.parent.mkdir(parents=True)
+        hides.write_text('btop\n')
+        self.env['OMARCHY_PATH'] = str(hides.parents[2])
+        source = self.system / 'btop.desktop'
+        original = b'[Desktop Entry]\nType=Application\nName=btop++\nExec=btop\nTerminal=true\n'
+        source.write_bytes(original)
+        entry = self.entry(source.name)
+        result = self.call('copy-visible', {'id': entry['id'], 'token': entry['token']})
+        copy = self.entry(result['id'])
+        self.assertEqual(copy['id'], 'oh-my-launch-btop.desktop')
+        self.assertEqual(copy['visibilityReasons'], [])
+        self.assertEqual(Path(copy['path']).read_bytes(), original)
+        self.assertEqual(copy['provenance'], 'plugin-created')
+        self.call('copy-visible', {'id': entry['id'], 'token': entry['token']}, ok=False)
+        self.call('remove', {'id': copy['id'], 'token': copy['token']})
+        self.assertFalse(Path(copy['path']).exists())
+        self.assertEqual(source.read_bytes(), original)
+        self.assertEqual(hides.read_text(), 'btop\n')
+
+    def test_copy_does_not_expose_independently_hidden_entry(self):
+        hides = Path(self.temp.name) / 'omarchy/default/omarchy/launcher.hides'
+        hides.parent.mkdir(parents=True)
+        hides.write_text('btop\n')
+        self.env['OMARCHY_PATH'] = str(hides.parents[2])
+        (self.system / 'btop.desktop').write_text('[Desktop Entry]\nType=Application\nName=btop\nExec=btop\nNoDisplay=true\n')
+        entry = self.entry('btop.desktop')
+        self.call('copy-visible', {'id': entry['id'], 'token': entry['token']}, ok=False)
+        self.assertFalse((self.user / 'oh-my-launch-btop.desktop').exists())
+
     def test_lookup_reads_only_matching_desktop_id_and_its_lower_layers(self):
         same_id = self.user / 'tools-demo.desktop'
         nested = self.system / 'tools' / 'demo.desktop'

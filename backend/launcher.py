@@ -524,6 +524,22 @@ def target_and_original(ident, entry):
 
 def mutate(req, action):
     ident, entry = request_entry(req)
+    if action == 'copy-visible':
+        if entry['visibilityReasons'] != ['Omarchy launcher hide list']:
+            raise Conflict('A visible copy requires the Omarchy hide list to be the only visibility restriction')
+        copy_id = valid_id('oh-my-launch-' + ident)
+        if copy_id.removesuffix('.desktop') in launcher_hides():
+            raise Conflict('The copy ID is also on the Omarchy launcher hide list')
+        if copy_id in discover(only=copy_id) or state_read(copy_id):
+            raise Conflict('Visible copy already exists or its desktop ID is in use')
+        source = read_file(Path(entry['path']))
+        if entry_token(Path(entry['path']), source) != entry['token']:
+            raise Conflict('Desktop entry changed; refresh and review it again')
+        target = xdg()[0] / copy_id
+        record = {'id': copy_id, 'target': str(target), 'original': None,
+                  'created': True, 'kind': 'copy', 'written': digest(source)}
+        transaction(copy_id, target, None, source, None, record)
+        return {'ok': True, 'id': copy_id, 'path': str(target)}
     target, current = target_and_original(ident, entry)
     record = state_read(ident)
     if record and (record['target'] != str(target) or current is None or digest(current) != record['written']):
@@ -763,7 +779,7 @@ def main():
         fcntl.flock(fd, fcntl.LOCK_EX)
         if action == 'create':
             return create(req)
-        if action in ('edit', 'hide', 'unhide', 'restore', 'remove'):
+        if action in ('edit', 'hide', 'unhide', 'restore', 'remove', 'copy-visible'):
             return mutate(req, action)
         raise Conflict('Unknown action')
     finally:
