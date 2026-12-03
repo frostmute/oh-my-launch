@@ -521,6 +521,7 @@ Panel {
         }
 
         Flickable {
+          id: shortcutViewport
           width: parent.width
           height: Math.max(0, parent.height - y)
           visible: root.mode === "shortcuts"
@@ -686,7 +687,7 @@ Panel {
 
             ListView {
               width: parent.width
-              height: Style.space(180)
+              height: Math.max(Style.space(180), shortcutViewport.height - y)
               clip: true
               model: root.filteredLiveBindings
               delegate: Text {
