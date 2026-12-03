@@ -588,5 +588,33 @@ class LauncherTests(unittest.TestCase):
         self.assertIn('top-level', names)
         self.assertNotIn('action-only', names)
 
+    def test_prefs_persistence_safe_defaults_and_corruption_recovery(self):
+        state_dir = Path(self.temp.name) / 'state' / 'oh-my-launch'
+        self.assertEqual(self.call('list')['prefs'], {'entriesView': 'list'})
+        self.assertFalse(state_dir.exists())
+
+        saved = self.call('prefs', {'entriesView': 'grid'})
+        self.assertEqual(saved['prefs'], {'entriesView': 'grid'})
+        self.assertEqual(self.call('list')['prefs'], {'entriesView': 'grid'})
+
+        self.call('prefs', {'entriesView': 'invalid'}, ok=False)
+        self.assertEqual(self.call('list')['prefs'], {'entriesView': 'grid'})
+
+        prefs_file = state_dir / 'prefs.json'
+        prefs_file.write_text('{corrupt json')
+        self.assertEqual(self.call('list')['prefs'], {'entriesView': 'list'})
+        self.assertEqual(self.call('prefs', {'entriesView': 'grid'})['prefs'], {'entriesView': 'grid'})
+
+        prefs_file.write_text(json.dumps({'entriesView': 'bogus'}))
+        self.assertEqual(self.call('list')['prefs'], {'entriesView': 'list'})
+
+        outside = Path(self.temp.name) / 'outside-prefs.json'
+        outside.write_text('{"entriesView": "grid"}')
+        prefs_file.unlink()
+        prefs_file.symlink_to(outside)
+        self.assertEqual(self.call('list')['prefs'], {'entriesView': 'list'})
+        self.call('prefs', {'entriesView': 'list'}, ok=False)
+        self.assertEqual(outside.read_text(), '{"entriesView": "grid"}')
+
 if __name__ == '__main__':
     unittest.main()

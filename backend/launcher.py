@@ -17,6 +17,8 @@ import sys
 DESKTOP_LIMIT = 4 * 1024 * 1024
 # A pending journal can contain two base64 copies of the original.
 STATE_LIMIT = 16 * 1024 * 1024
+PREFS_LIMIT = 64 * 1024
+VALID_ENTRIES_VIEWS = ('list', 'grid')
 RENAME_NOREPLACE = 1
 RENAME_EXCHANGE = 2
 
@@ -784,6 +786,60 @@ def list_icons(req):
     return {'icons': items}
 
 
+def prefs_path():
+    return xdg()[2] / 'prefs.json'
+
+
+def _normalize_prefs(data):
+    view = data.get('entriesView') if isinstance(data, dict) else None
+    return {'entriesView': view if view in VALID_ENTRIES_VIEWS else 'list'}
+
+
+def read_prefs():
+    path = prefs_path()
+    try:
+        dir_fd = open_dir(path.parent, False)
+    except (FileNotFoundError, OSError, Conflict):
+        return {'entriesView': 'list'}
+    try:
+        raw = maybe_read_at(dir_fd, path.name)
+    except (OSError, Conflict):
+        return {'entriesView': 'list'}
+    finally:
+        os.close(dir_fd)
+    if raw is None or len(raw) > PREFS_LIMIT:
+        return {'entriesView': 'list'}
+    try:
+        parsed = json.loads(raw.decode('utf-8'))
+    except (UnicodeError, ValueError):
+        return {'entriesView': 'list'}
+    return _normalize_prefs(parsed)
+
+
+def write_prefs(req):
+    view = req.get('entriesView')
+    if view not in VALID_ENTRIES_VIEWS:
+        raise Conflict('Unsupported entriesView preference')
+    path = prefs_path()
+    dir_fd = open_dir(path.parent, True)
+    try:
+        current = maybe_read_at(dir_fd, path.name)
+    finally:
+        os.close(dir_fd)
+    merged = {}
+    if current is not None and len(current) <= PREFS_LIMIT:
+        try:
+            parsed = json.loads(current.decode('utf-8'))
+            if isinstance(parsed, dict):
+                merged = dict(parsed)
+        except (UnicodeError, ValueError):
+            merged = {}
+    merged['entriesView'] = view
+    data = (json.dumps(merged, ensure_ascii=False, indent=2) + '\n').encode('utf-8')
+    atomic(path, data, current)
+    return {'ok': True, 'prefs': _normalize_prefs(merged)}
+
+
 def main():
     if len(sys.argv) != 2:
         raise Conflict('Expected one action')
@@ -807,7 +863,7 @@ def main():
                 entry['owned'] = False
                 entry['managed'] = True
                 entry['error'] = str(exc)
-        return {'entries': sorted(entries.values(), key=lambda x: (x['name'].casefold(), x['id']))}
+        return {'entries': sorted(entries.values(), key=lambda x: (x['name'].casefold(), x['id'])), 'prefs': read_prefs()}
     if action == 'uninstall-preview':
         return uninstall_preview(req)
     if action == 'uninstall':
@@ -819,6 +875,8 @@ def main():
         fcntl.flock(fd, fcntl.LOCK_EX)
         if action == 'create':
             return create(req)
+        if action == 'prefs':
+            return write_prefs(req)
         if action in ('edit', 'hide', 'unhide', 'restore', 'remove', 'copy-visible'):
             return mutate(req, action)
         raise Conflict('Unknown action')

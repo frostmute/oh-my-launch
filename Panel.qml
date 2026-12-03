@@ -16,6 +16,13 @@ Panel {
   property string statusText: ""
   property string mode: "list"
   property string entriesView: "list"
+  property string entryFilter: "all"
+  property int cursorIndex: -1
+  property string cursorEntryId: ""
+  property bool prefsDirty: false
+  property bool prefsWriteQueued: false
+  property string pendingEntriesView: ""
+  property string prefsWriteBody: "{}"
   property string pendingAction: ""
   property string requestAction: ""
   property string requestBody: "{}"
@@ -36,12 +43,88 @@ Panel {
   property bool capturingChord: false
   property string pendingShortcutChord: ""
 
+  readonly property var filterOptions: [
+    { value: "all", label: "All" },
+    { value: "user", label: "User" },
+    { value: "managed", label: "Managed" },
+    { value: "hidden", label: "Hidden" },
+    { value: "issues", label: "Issues" }
+  ]
+
+  component EntryIcon: Item {
+    id: iconSlot
+    property real size: Style.space(22)
+    property string iconName: ""
+    property bool isHidden: false
+    property real fallbackPixelSize: Math.round(size * 0.65)
+    width: size
+    height: size
+    opacity: isHidden ? 0.55 : 1.0
+
+    Image {
+      id: slotImage
+      anchors.fill: parent
+      sourceSize.width: Math.max(48, Math.round(iconSlot.size * 2))
+      sourceSize.height: Math.max(48, Math.round(iconSlot.size * 2))
+      asynchronous: true
+      smooth: true
+      mipmap: true
+      fillMode: Image.PreserveAspectFit
+      source: iconField.previewSource(iconSlot.iconName)
+      visible: status === Image.Ready
+    }
+
+    Text {
+      textFormat: Text.PlainText
+      anchors.centerIn: parent
+      visible: slotImage.status !== Image.Ready
+      text: "󰀻"
+      color: Commons.Color.popups.text
+      opacity: 0.45
+      font.family: Style.font.family
+      font.pixelSize: iconSlot.fallbackPixelSize
+    }
+  }
+
+  component StatusPill: BorderSurface {
+    id: pill
+    required property string label
+    property string role: "muted"
+    readonly property color roleColor: role === "urgent"
+      ? Commons.Color.urgent
+      : role === "warning"
+        ? Commons.Color.warning
+        : role === "accent"
+          ? Commons.Color.accent
+          : Commons.Color.popups.text
+    implicitWidth: pillLabel.implicitWidth + Style.space(10)
+    implicitHeight: pillLabel.implicitHeight + Style.space(4)
+    radius: Style.cornerRadius
+    color: Util.alpha(roleColor, role === "muted" ? 0.08 : 0.14)
+    borderSpec: Border.flat(Util.alpha(roleColor, role === "muted" ? 0.25 : 0.45), Style.normalBorderWidth)
+
+    Text {
+      textFormat: Text.PlainText
+      id: pillLabel
+      anchors.centerIn: parent
+      text: pill.label
+      color: pill.role === "muted" ? Util.alpha(Commons.Color.popups.text, 0.78) : pill.roleColor
+      font.family: Style.font.family
+      font.pixelSize: Style.font.caption
+      font.bold: pill.role === "urgent" || pill.role === "accent"
+    }
+  }
+
   readonly property var filtered: entries.filter(function(e) {
+    if (!matchesEntryFilter(e)) return false
     var q = search.text.toLowerCase()
+    if (!q) return true
     return String(e.name || "").toLowerCase().indexOf(q) >= 0 ||
       String(e.id || "").toLowerCase().indexOf(q) >= 0 ||
       String(e.provenance || "").toLowerCase().indexOf(q) >= 0
   })
+
+  onFilteredChanged: syncCursor()
 
   readonly property var entryOptions: [{ value: "@oh-my-launch", label: "Open Oh My Launch" }].concat(entries.filter(function(e) {
     return !e.error
@@ -74,11 +157,17 @@ Panel {
     pendingAction = ""
     capturingChord = false
     pendingShortcutChord = ""
-    iconField.closeThemePicker()
+    iconField.closeThemePicker(false)
   }
 
   onOpenedChanged: {
     if (!opened) resetTransientState()
+  }
+
+  function focusListSearch() {
+    Qt.callLater(function() {
+      if (root.opened && root.mode === "list") search.forceActiveFocus()
+    })
   }
 
   function open() {
@@ -88,6 +177,7 @@ Panel {
     mode = "list"
     controller.show()
     refresh()
+    focusListSearch()
   }
 
   function refresh(preserveStatus) {
@@ -98,6 +188,88 @@ Panel {
   function refreshShortcuts(preserveStatus) {
     preserveShortcutStatusOnRefresh = !!preserveStatus
     invokeShortcut("list", {})
+  }
+
+  function setEntriesView(view) {
+    if (view !== "list" && view !== "grid") return
+    if (entriesView === view && !prefsDirty) return
+    entriesView = view
+    prefsDirty = true
+    pendingEntriesView = view
+    entryPointerGate.reset()
+    flushPrefs()
+  }
+
+  function flushPrefs() {
+    if (prefsBackend.running) {
+      prefsWriteQueued = true
+      return
+    }
+    if (!pendingEntriesView) return
+    prefsWriteQueued = false
+    prefsWriteBody = JSON.stringify({ entriesView: pendingEntriesView })
+    prefsBackend.command = ["python3", decodeURIComponent(String(Qt.resolvedUrl("backend/launcher.py")).replace(/^file:\/\//, "")), "prefs"]
+    prefsBackend.stdinEnabled = true
+    prefsBackend.running = true
+  }
+
+  function matchesEntryFilter(entry) {
+    if (!entry) return false
+    if (entryFilter === "user") {
+      return entry.provenance === "user" || entry.provenance === "plugin-created" || entry.provenance === "browser-managed"
+    }
+    if (entryFilter === "managed") return !!entry.owned
+    if (entryFilter === "hidden") return (entry.visibilityReasons || []).length > 0
+    if (entryFilter === "issues") return !!entry.error || !!entry.ambiguous || (!!entry.managed && !entry.owned)
+    return true
+  }
+
+  function clearEntriesFilters() {
+    search.text = ""
+    entryFilter = "all"
+    focusListSearch()
+  }
+
+  function syncCursor() {
+    var list = filtered || []
+    if (list.length === 0) {
+      cursorIndex = -1
+      cursorEntryId = ""
+      return
+    }
+    if (cursorEntryId !== "") {
+      for (var i = 0; i < list.length; i++) {
+        if (list[i].id === cursorEntryId) {
+          cursorIndex = i
+          return
+        }
+      }
+    }
+    var idx = cursorIndex
+    if (idx < 0 || idx >= list.length) idx = 0
+    cursorIndex = idx
+    cursorEntryId = String(list[idx].id || "")
+  }
+
+  function moveCursor(delta) {
+    var list = filtered || []
+    if (list.length === 0) {
+      cursorIndex = -1
+      cursorEntryId = ""
+      return
+    }
+    var next = cursorIndex < 0 ? 0 : Math.max(0, Math.min(list.length - 1, cursorIndex + delta))
+    cursorIndex = next
+    cursorEntryId = String(list[next].id || "")
+    entryPointerGate.reset()
+    if (entriesView === "grid") entriesGrid.positionViewAtIndex(next, GridView.Contain)
+    else entriesList.positionViewAtIndex(next, ListView.Contain)
+  }
+
+  function activateCursor() {
+    var list = filtered || []
+    if (cursorIndex < 0 || cursorIndex >= list.length) return
+    choose(list[cursorIndex])
   }
 
   function invoke(action, body) {
@@ -125,9 +297,10 @@ Panel {
   }
 
   function choose(entry) {
+    if (!entry) return
     selected = entry
     uninstallPreview = null
-    iconField.closeThemePicker()
+    iconField.closeThemePicker(false)
     nameField.text = entry.name || ""
     commentField.text = entry.comment || ""
     iconField.originalIcon = typeof entry.originalIcon === "string" ? entry.originalIcon : (entry.icon || "")
@@ -136,30 +309,43 @@ Panel {
     pathField.text = entry.workingDirectory || ""
     terminal.value = entry.terminal ? "yes" : "no"
     mode = "detail"
+    Qt.callLater(function() { if (root.opened && root.mode === "detail") nameField.forceActiveFocus() })
+  }
+
+  function sanitizeSingleLine(value, maxLen) {
+    var s = String(value || "").replace(/[\r\n\t\u202A-\u202E\u2066-\u2069]+/g, " ").trim()
+    if (maxLen && s.length > maxLen) return s.slice(0, maxLen - 1) + "…"
+    return s
+  }
+
+  function statusBadges(entry) {
+    if (!entry) return []
+    var badges = []
+    var prov = sanitizeSingleLine(entry.provenance || entry.source || "", 24)
+    if (prov) badges.push({ label: prov, role: "muted" })
+    if ((entry.visibilityReasons || []).length) badges.push({ label: "hidden", role: "warning" })
+    if (entry.managed && !entry.owned) badges.push({ label: "conflict", role: "urgent" })
+    else if (entry.owned) badges.push({ label: "managed", role: "accent" })
+    if (entry.ambiguous) badges.push({ label: "ambiguous", role: "warning" })
+    if (entry.error) badges.push({ label: "error", role: "urgent" })
+    return badges
   }
 
   function entryMeta(entry) {
-    if (!entry) return ""
-    var parts = [String(entry.provenance || entry.source || "")]
-    if ((entry.visibilityReasons || []).length) parts.push("hidden")
-    if (entry.managed && !entry.owned) parts.push("conflict")
-    else if (entry.owned) parts.push("managed")
-    if (entry.ambiguous) parts.push("ambiguous")
-    if (entry.error) parts.push("error")
-    return parts.filter(function(part) { return part !== "" }).join("  ·  ")
+    return statusBadges(entry).map(function(b) { return b.label }).join("  ·  ")
   }
 
   function entrySummary(entry) {
     if (!entry) return ""
     var meta = entryMeta(entry)
-    var title = String(entry.name || entry.id || "")
+    var title = sanitizeSingleLine(entry.name || entry.id || "", 120)
     return meta ? (title + "  ·  " + meta) : title
   }
 
   function openCreate() {
     selected = null
     uninstallPreview = null
-    iconField.closeThemePicker()
+    iconField.closeThemePicker(false)
     idField.text = ""
     nameField.text = ""
     commentField.text = ""
@@ -171,6 +357,7 @@ Panel {
     kind.value = "application"
     terminal.value = "no"
     mode = "create"
+    Qt.callLater(function() { if (root.opened && root.mode === "create") idField.forceActiveFocus() })
   }
 
   function openShortcuts(entry) {
@@ -288,6 +475,9 @@ Panel {
         }
         if (root.requestAction === "list") {
           root.entries = result.entries || []
+          if (!root.prefsDirty && result.prefs && (result.prefs.entriesView === "list" || result.prefs.entriesView === "grid")) {
+            root.entriesView = result.prefs.entriesView
+          }
           if (!root.preserveStatusOnRefresh) {
             root.statusText = root.entries.length + " entries"
           }
@@ -302,11 +492,27 @@ Panel {
           root.statusText = "Saved. Changes appear automatically when the shell rescans desktop entries."
           root.mode = "list"
           root.selected = null
+          root.focusListSearch()
           Qt.callLater(function() { root.refresh(true) })
         }
       } catch (e) {
         root.preserveStatusOnRefresh = false
         root.statusText = "Backend error: " + String(errors.text || e)
+      }
+    }
+  }
+
+  Process {
+    id: prefsBackend
+    onStarted: { write(root.prefsWriteBody); stdinEnabled = false }
+    stdout: StdioCollector { waitForEnd: true }
+    stderr: StdioCollector { waitForEnd: true }
+    onExited: function(code) {
+      if (root.prefsWriteQueued) {
+        root.prefsWriteQueued = false
+        Qt.callLater(root.flushPrefs)
+      } else if (code === 0) {
+        root.prefsDirty = false
       }
     }
   }
@@ -408,16 +614,60 @@ Panel {
           event.accepted = true
           return
         }
+        if (kind.popupOpen || terminal.popupOpen || shortcutEntryPicker.popupOpen) {
+          return
+        }
         if (event.key === Qt.Key_Escape) {
           if (iconField.themePickerOpen) {
-            iconField.closeThemePicker()
+            iconField.closeThemePicker(true)
           } else if (root.mode !== "list") {
             root.mode = "list"
             root.selected = null
+            root.focusListSearch()
+          } else if (search.text !== "" || root.entryFilter !== "all") {
+            root.clearEntriesFilters()
           } else {
             root.close()
           }
           event.accepted = true
+          return
+        }
+        if (root.mode === "list") {
+          if (event.text === "/" && !(event.modifiers & (Qt.ControlModifier | Qt.AltModifier | Qt.MetaModifier)) && !search.activeFocus) {
+            search.forceActiveFocus()
+            event.accepted = true
+            return
+          }
+          if (!viewModeToggle.activeFocus) {
+            if (event.key === Qt.Key_Up) {
+              root.moveCursor(root.entriesView === "grid" ? -entriesGrid.columns : -1)
+              event.accepted = true
+              return
+            }
+            if (event.key === Qt.Key_Down) {
+              root.moveCursor(root.entriesView === "grid" ? entriesGrid.columns : 1)
+              event.accepted = true
+              return
+            }
+            if (root.entriesView === "grid" && (!search.activeFocus || search.text === "")) {
+              var dir = Util.readingKey(event, false)
+              if (dir === Qt.Key_Left) {
+                root.moveCursor(-1)
+                event.accepted = true
+                return
+              }
+              if (dir === Qt.Key_Right) {
+                root.moveCursor(1)
+                event.accepted = true
+                return
+              }
+            }
+            if ((event.key === Qt.Key_Return || event.key === Qt.Key_Enter) && search.activeFocus) {
+              root.activateCursor()
+              event.accepted = true
+              return
+            }
+          }
         }
       }
 
@@ -425,37 +675,60 @@ Panel {
         anchors.fill: parent
         spacing: Style.space(8)
 
-        Column {
+        PanelHero {
           width: parent.width
-          spacing: Style.space(3)
-          Text {
-            textFormat: Text.PlainText
-            text: "Oh My Launch"
-            color: Commons.Color.popups.text
-            font.family: Style.font.family
-            font.pixelSize: Style.font.title
-            font.bold: true
+          foreground: Commons.Color.popups.text
+          title: "Oh My Launch"
+          meta: root.mode === "list"
+            ? "Desktop entries"
+            : root.mode === "create"
+              ? "New launcher"
+              : root.mode === "detail"
+                ? "Entry details"
+                : "Hyprland shortcuts"
+          detail: root.mode === "list"
+            ? ((root.filtered.length !== root.entries.length)
+              ? (root.filtered.length + " / " + root.entries.length)
+              : String(root.entries.length))
+            : ""
+          iconComponent: Item {
+            width: Style.space(30)
+            height: Style.space(30)
+            Text {
+              textFormat: Text.PlainText
+              anchors.centerIn: parent
+              text: "󰀻"
+              color: Commons.Color.popups.text
+              font.family: Style.font.family
+              font.pixelSize: Style.font.display
+            }
           }
-          Text {
-            width: parent.width
-            textFormat: Text.PlainText
-            text: root.statusText
-            color: Commons.Color.popups.text
-            opacity: 0.7
-            font.family: Style.font.family
-            font.pixelSize: Style.font.caption
-            wrapMode: Text.Wrap
-            maximumLineCount: 3
-            elide: Text.ElideRight
+          trailingControl: HeroButton {
+            glyph: "✕"
+            tooltip: "Close"
+            onClicked: root.close()
           }
+        }
+
+        Text {
+          width: parent.width
+          textFormat: Text.PlainText
+          visible: root.statusText !== ""
+          text: root.statusText
+          color: Commons.Color.popups.text
+          opacity: 0.72
+          font.family: Style.font.family
+          font.pixelSize: Style.font.caption
+          wrapMode: Text.Wrap
+          maximumLineCount: 3
+          elide: Text.ElideRight
         }
 
         Row {
           spacing: Style.space(6)
-          Button { text: "Entries"; bordered: true; active: root.mode === "list"; focusable: true; onClicked: { root.mode = "list"; root.selected = null; root.refresh() } }
-          Button { text: "New launcher"; bordered: true; active: root.mode === "create"; focusable: true; onClicked: root.openCreate() }
-          Button { text: "Shortcuts"; bordered: true; active: root.mode === "shortcuts"; focusable: true; onClicked: root.openShortcuts(null) }
-          Button { text: "Close"; focusable: true; onClicked: root.close() }
+          Button { text: "Entries"; bordered: true; active: root.mode === "list"; foreground: Commons.Color.popups.text; focusable: true; onClicked: { root.mode = "list"; root.selected = null; root.focusListSearch(); root.refresh() } }
+          Button { text: "New launcher"; bordered: true; active: root.mode === "create"; foreground: Commons.Color.popups.text; focusable: true; onClicked: root.openCreate() }
+          Button { text: "Shortcuts"; bordered: true; active: root.mode === "shortcuts"; foreground: Commons.Color.popups.text; focusable: true; onClicked: root.openShortcuts(null) }
         }
 
         PanelSeparator { width: parent.width }
@@ -468,35 +741,171 @@ Panel {
             id: search
             anchors.verticalCenter: parent.verticalCenter
             width: Math.max(0, parent.width - viewModeToggle.implicitWidth - parent.spacing)
-            placeholderText: "Search entries by name, desktop ID, or provenance"
+            foreground: Commons.Color.popups.text
+            placeholderText: "Search entries by name, ID, or provenance (/ to focus)"
           }
           ButtonGroup {
             id: viewModeToggle
             anchors.verticalCenter: parent.verticalCenter
             spacing: Style.space(4)
+            foreground: Commons.Color.popups.text
+            background: Commons.Color.popups.background
             value: root.entriesView
             options: [
               { value: "list", label: "List", tooltip: "Show entries as a list" },
               { value: "grid", label: "Grid", tooltip: "Show entries as a grid with icons" }
             ]
-            onChanged: function(v) { root.entriesView = v }
+            onChanged: function(v) {
+              root.setEntriesView(v)
+              root.focusListSearch()
+            }
           }
+        }
+
+        Flow {
+          id: filterFlow
+          width: parent.width
+          visible: root.mode === "list"
+          spacing: Style.space(6)
+          Repeater {
+            model: root.filterOptions
+            delegate: Button {
+              required property var modelData
+              text: modelData.label
+              bordered: true
+              selected: root.entryFilter === modelData.value
+              foreground: Commons.Color.popups.text
+              fontSize: Style.font.caption
+              horizontalPadding: Style.space(8)
+              verticalPadding: Style.space(4)
+              focusable: true
+              onClicked: {
+                root.entryFilter = modelData.value
+                root.focusListSearch()
+              }
+            }
+          }
+        }
+
+        PointerMoveGate {
+          id: entryPointerGate
+          referenceItem: root.entriesView === "grid" ? entriesGrid : entriesList
         }
 
         ListView {
           id: entriesList
           width: parent.width
           height: Math.max(0, parent.height - y)
-          visible: root.mode === "list" && root.entriesView === "list"
+          visible: root.mode === "list" && root.entriesView === "list" && root.filtered.length > 0
           clip: true
+          spacing: Style.space(4)
+          boundsBehavior: Flickable.StopAtBounds
           model: visible ? root.filtered : []
-          delegate: Button {
+          delegate: Item {
+            id: listCell
+            required property int index
             required property var modelData
-            width: ListView.view.width
-            text: root.entrySummary(modelData)
-            leftAlign: true
-            focusable: true
-            onClicked: root.choose(modelData)
+            width: entriesList.width
+            height: Style.space(46)
+
+            CursorSurface {
+              id: listRow
+              anchors.fill: parent
+              clip: true
+              bordered: true
+              foreground: Commons.Color.popups.text
+              hasCursor: listCell.index === root.cursorIndex
+              scale: listMouse.pressed ? 0.99 : 1
+
+              Behavior on scale {
+                NumberAnimation {
+                  duration: Style.duration(160)
+                  easing.type: Easing.Bezier
+                  easing.bezierCurve: Style.easeOut
+                }
+              }
+
+              PanelToolTip {
+                visible: root.mode === "list" && root.entriesView === "list" && listMouse.containsMouse
+                text: root.sanitizeSingleLine(root.entrySummary(listCell.modelData), 200)
+              }
+
+              Row {
+                anchors.fill: parent
+                anchors.leftMargin: Style.space(10)
+                anchors.rightMargin: Style.space(10)
+                spacing: Style.space(10)
+
+                EntryIcon {
+                  id: listIcon
+                  anchors.verticalCenter: parent.verticalCenter
+                  size: Style.space(22)
+                  iconName: String(listCell.modelData.icon || "")
+                  isHidden: (listCell.modelData.visibilityReasons || []).length > 0
+                }
+
+                Column {
+                  anchors.verticalCenter: parent.verticalCenter
+                  width: Math.max(0, parent.width - listIcon.width - listPills.width - parent.spacing * 2)
+                  spacing: Style.space(1)
+
+                  Text {
+                    textFormat: Text.PlainText
+                    width: parent.width
+                    text: root.sanitizeSingleLine(listCell.modelData.name || listCell.modelData.id, 120)
+                    color: Commons.Color.popups.text
+                    font.family: Style.font.family
+                    font.pixelSize: Style.font.body
+                    font.bold: true
+                    elide: Text.ElideRight
+                  }
+
+                  Text {
+                    textFormat: Text.PlainText
+                    width: parent.width
+                    text: root.sanitizeSingleLine(listCell.modelData.id, 120)
+                    color: Commons.Color.popups.text
+                    opacity: 0.6
+                    font.family: Style.font.family
+                    font.pixelSize: Style.font.caption
+                    elide: Text.ElideRight
+                  }
+                }
+
+                Row {
+                  id: listPills
+                  anchors.verticalCenter: parent.verticalCenter
+                  spacing: Style.space(4)
+                  Repeater {
+                    model: root.statusBadges(listCell.modelData)
+                    delegate: StatusPill {
+                      required property var modelData
+                      label: modelData.label
+                      role: modelData.role
+                    }
+                  }
+                }
+              }
+
+              MouseArea {
+                id: listMouse
+                anchors.fill: parent
+                scale: 1 / listRow.scale
+                hoverEnabled: true
+                cursorShape: Qt.PointingHandCursor
+                onPositionChanged: function(mouse) {
+                  if (entryPointerGate.moved(listCell, mouse)) {
+                    root.cursorIndex = listCell.index
+                    root.cursorEntryId = String(listCell.modelData.id || "")
+                  }
+                }
+                onClicked: {
+                  root.cursorIndex = listCell.index
+                  root.cursorEntryId = String(listCell.modelData.id || "")
+                  root.choose(listCell.modelData)
+                }
+              }
+            }
           }
         }
 
@@ -516,52 +925,34 @@ Panel {
           id: entriesGrid
           width: parent.width
           height: Math.max(0, parent.height - y)
-          visible: root.mode === "list" && root.entriesView === "grid"
+          visible: root.mode === "list" && root.entriesView === "grid" && root.filtered.length > 0
           clip: true
           boundsBehavior: Flickable.StopAtBounds
-          readonly property int columns: Math.max(1, Math.floor(width / Style.space(165)))
+          readonly property int columns: Math.max(1, Math.floor(width / Style.space(175)))
           cellWidth: Math.max(Style.space(120), Math.floor(width / columns))
           cellHeight: Math.max(
-            Style.space(110),
+            Style.space(130),
             Style.space(3) * 2 + Style.space(8) * 2 + Style.space(40) + Style.space(6) * 2 +
-            Math.ceil(gridNameMetrics.height) * 2 + Math.ceil(gridMetaMetrics.height) * 2 + Style.space(4)
+            Math.ceil(gridNameMetrics.height) * 2 + (Math.ceil(gridMetaMetrics.height) + Style.space(4)) * 2 + Style.space(8)
           )
           model: visible ? root.filtered : []
           delegate: Item {
             id: gridCell
+            required property int index
             required property var modelData
             width: entriesGrid.cellWidth
             height: entriesGrid.cellHeight
 
-            BorderSurface {
+            CursorSurface {
               id: card
               anchors.fill: parent
               anchors.margins: Style.space(3)
-              radius: Style.cornerRadius
-              activeFocusOnTab: true
-
-              readonly property bool isHidden: (gridCell.modelData.visibilityReasons || []).length > 0
-              readonly property bool hasIssue: !!gridCell.modelData.error || (!!gridCell.modelData.managed && !gridCell.modelData.owned)
-              readonly property bool hot: cardMouse.containsMouse
-              readonly property bool focused: activeFocus
-
-              color: cardMouse.pressed
-                ? Style.pressedFillFor(Commons.Color.popups.text, Commons.Color.accent)
-                : focused
-                  ? Style.focusFillFor(Commons.Color.popups.text, Commons.Color.accent)
-                  : hot
-                    ? Style.hoverFillFor(Commons.Color.popups.text, Commons.Color.accent)
-                    : Style.normalFillFor(Commons.Color.popups.text, Commons.Color.accent)
-
-              borderSpec: focused
-                ? Border.controlSpec("focus", Commons.Color.popups.text, Commons.Color.accent)
-                : hot
-                  ? Border.controlSpec("hover-cursor", Commons.Color.popups.text, Commons.Color.accent)
-                  : Border.controlSpec("normal", Commons.Color.popups.text, Commons.Color.accent)
-
-              Behavior on color { ColorAnimation { duration: Style.duration(120) } }
-
+              clip: true
+              bordered: true
+              foreground: Commons.Color.popups.text
+              hasCursor: gridCell.index === root.cursorIndex
               scale: cardMouse.pressed ? 0.97 : 1
+
               Behavior on scale {
                 NumberAnimation {
                   duration: Style.duration(160)
@@ -570,13 +961,9 @@ Panel {
                 }
               }
 
-              Keys.onReturnPressed: root.choose(gridCell.modelData)
-              Keys.onEnterPressed: root.choose(gridCell.modelData)
-              Keys.onSpacePressed: root.choose(gridCell.modelData)
-
               PanelToolTip {
-                visible: cardMouse.containsMouse
-                text: root.entrySummary(gridCell.modelData)
+                visible: root.mode === "list" && root.entriesView === "grid" && cardMouse.containsMouse
+                text: root.sanitizeSingleLine(root.entrySummary(gridCell.modelData), 200)
               }
 
               Column {
@@ -584,41 +971,17 @@ Panel {
                 anchors.margins: Style.space(8)
                 spacing: Style.space(6)
 
-                Item {
+                EntryIcon {
                   anchors.horizontalCenter: parent.horizontalCenter
-                  width: Style.space(40)
-                  height: Style.space(40)
-                  opacity: card.isHidden ? 0.55 : 1.0
-
-                  Image {
-                    id: gridIcon
-                    anchors.fill: parent
-                    sourceSize.width: Math.max(64, width * 2)
-                    sourceSize.height: Math.max(64, height * 2)
-                    asynchronous: true
-                    smooth: true
-                    mipmap: true
-                    fillMode: Image.PreserveAspectFit
-                    source: iconField.previewSource(gridCell.modelData.icon)
-                    visible: status === Image.Ready
-                  }
-
-                  Text {
-                    textFormat: Text.PlainText
-                    anchors.centerIn: parent
-                    visible: gridIcon.status !== Image.Ready
-                    text: "󰀻"
-                    color: Commons.Color.popups.text
-                    opacity: 0.45
-                    font.family: Style.font.family
-                    font.pixelSize: Style.space(26)
-                  }
+                  size: Style.space(40)
+                  iconName: String(gridCell.modelData.icon || "")
+                  isHidden: (gridCell.modelData.visibilityReasons || []).length > 0
                 }
 
                 Text {
                   textFormat: Text.PlainText
                   width: parent.width
-                  text: String(gridCell.modelData.name || gridCell.modelData.id)
+                  text: root.sanitizeSingleLine(gridCell.modelData.name || gridCell.modelData.id, 120)
                   color: Commons.Color.popups.text
                   font.family: Style.font.family
                   font.pixelSize: Style.font.body
@@ -629,18 +992,31 @@ Panel {
                   elide: Text.ElideRight
                 }
 
-                Text {
-                  textFormat: Text.PlainText
-                  width: parent.width
-                  text: root.entryMeta(gridCell.modelData)
-                  color: card.hasIssue ? Commons.Color.urgent : Commons.Color.popups.text
-                  opacity: card.hasIssue ? 0.95 : 0.7
-                  font.family: Style.font.family
-                  font.pixelSize: Style.font.caption
-                  horizontalAlignment: Text.AlignHCenter
-                  wrapMode: Text.Wrap
-                  maximumLineCount: 2
-                  elide: Text.ElideRight
+                Flow {
+                  id: cardPills
+                  property real naturalWidth: {
+                    var total = 0
+                    var count = 0
+                    for (var i = 0; i < children.length; i++) {
+                      if (children[i] && children[i].visible && children[i].implicitWidth > 0) {
+                        if (count > 0) total += spacing
+                        total += children[i].implicitWidth
+                        count++
+                      }
+                    }
+                    return total
+                  }
+                  anchors.horizontalCenter: parent.horizontalCenter
+                  width: Math.min(naturalWidth, parent.width)
+                  spacing: Style.space(4)
+                  Repeater {
+                    model: root.statusBadges(gridCell.modelData)
+                    delegate: StatusPill {
+                      required property var modelData
+                      label: modelData.label
+                      role: modelData.role
+                    }
+                  }
                 }
               }
 
@@ -650,11 +1026,62 @@ Panel {
                 scale: 1 / card.scale
                 hoverEnabled: true
                 cursorShape: Qt.PointingHandCursor
+                onPositionChanged: function(mouse) {
+                  if (entryPointerGate.moved(gridCell, mouse)) {
+                    root.cursorIndex = gridCell.index
+                    root.cursorEntryId = String(gridCell.modelData.id || "")
+                  }
+                }
                 onClicked: {
-                  card.forceActiveFocus()
+                  root.cursorIndex = gridCell.index
+                  root.cursorEntryId = String(gridCell.modelData.id || "")
                   root.choose(gridCell.modelData)
                 }
               }
+            }
+          }
+        }
+
+        Item {
+          width: parent.width
+          height: Math.max(0, parent.height - y)
+          visible: root.mode === "list" && root.filtered.length === 0
+
+          Column {
+            anchors.centerIn: parent
+            width: Math.min(parent.width - Style.space(32), Style.space(360))
+            spacing: Style.space(8)
+
+            Text {
+              textFormat: Text.PlainText
+              anchors.horizontalCenter: parent.horizontalCenter
+              text: "󰀻"
+              color: Commons.Color.popups.text
+              opacity: 0.35
+              font.family: Style.font.family
+              font.pixelSize: Style.font.display
+            }
+
+            Text {
+              textFormat: Text.PlainText
+              width: parent.width
+              text: root.entries.length === 0 ? "No desktop entries found." : "No matching entries."
+              color: Commons.Color.popups.text
+              opacity: 0.78
+              font.family: Style.font.family
+              font.pixelSize: Style.font.body
+              horizontalAlignment: Text.AlignHCenter
+              wrapMode: Text.Wrap
+            }
+
+            Button {
+              anchors.horizontalCenter: parent.horizontalCenter
+              visible: search.text !== "" || root.entryFilter !== "all"
+              text: "Clear search & filters"
+              bordered: true
+              foreground: Commons.Color.popups.text
+              focusable: true
+              onClicked: root.clearEntriesFilters()
             }
           }
         }

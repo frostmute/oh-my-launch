@@ -17,11 +17,34 @@ Column {
   property bool rescanQueued: false
   property var themeIcons: []
   property string themeStatus: ""
+  property int themeCursorIndex: -1
   spacing: Style.space(4)
 
-  function closeThemePicker() {
+  function closeThemePicker(restoreFocus) {
     themePickerOpen = false
     rescanQueued = false
+    if (restoreFocus && root.visible) {
+      Qt.callLater(function() { if (root.visible) field.forceActiveFocus() })
+    }
+  }
+
+  function selectThemeIcon(name) {
+    field.text = String(name || "")
+    closeThemePicker(true)
+  }
+
+  function moveThemeCursor(delta) {
+    var count = root.themeIcons ? root.themeIcons.length : 0
+    if (count === 0) {
+      root.themeCursorIndex = -1
+      return
+    }
+    var cur = root.themeCursorIndex
+    if (cur < 0 || cur >= count) cur = 0
+    else cur = Math.max(0, Math.min(count - 1, cur + delta))
+    root.themeCursorIndex = cur
+    themePointerGate.reset()
+    themeIconGrid.positionViewAtIndex(cur, GridView.Contain)
   }
 
   function previewSource(value) {
@@ -64,7 +87,9 @@ Column {
           root.themeStatus = String(result.error || iconErrors.text || "Icon scan failed")
         } else {
           root.themeIcons = result.icons || []
+          root.themeCursorIndex = root.themeIcons.length > 0 ? 0 : -1
           root.themeStatus = root.themeIcons.length + " theme icons"
+          themePointerGate.reset()
         }
       } catch (e) {
         root.themeStatus = "Icon scan error: " + String(iconErrors.text || e)
@@ -82,26 +107,34 @@ Column {
     TextField {
       id: field
       width: Math.max(0, parent.width - browse.implicitWidth - themeBtn.implicitWidth - resetBtn.implicitWidth - parent.spacing * 3)
+      foreground: Commons.Color.popups.text
       placeholderText: "Icon name or absolute local path"
     }
     Button {
       id: browse
       text: "Image…"
+      foreground: Commons.Color.popups.text
       focusable: true
       onClicked: picker.open()
     }
     Button {
       id: themeBtn
       text: root.themePickerOpen ? "Hide icons" : "Theme…"
+      foreground: Commons.Color.popups.text
       focusable: true
       onClicked: {
-        root.themePickerOpen = !root.themePickerOpen
-        if (root.themePickerOpen) root.loadThemeIcons()
+        if (root.themePickerOpen) {
+          root.closeThemePicker(false)
+        } else {
+          root.themePickerOpen = true
+          root.loadThemeIcons()
+        }
       }
     }
     Button {
       id: resetBtn
       text: "Reset"
+      foreground: Commons.Color.popups.text
       enabled: field.text !== root.originalIcon
       focusable: true
       onClicked: field.text = root.originalIcon
@@ -143,50 +176,162 @@ Column {
       TextField {
         id: themeFilter
         width: Math.max(0, parent.width - scanBtn.implicitWidth - parent.spacing)
+        foreground: Commons.Color.popups.text
         placeholderText: "Filter installed theme icons"
         onAccepted: root.loadThemeIcons()
       }
       Button {
         id: scanBtn
         text: "Search"
+        foreground: Commons.Color.popups.text
         focusable: true
         onClicked: root.loadThemeIcons()
       }
     }
 
     Text {
-      width: parent.width
       textFormat: Text.PlainText
+      width: parent.width
       text: root.themeStatus
       color: Commons.Color.popups.text
       font.family: Style.font.family
       font.pixelSize: Style.font.caption
     }
 
-    ListView {
+    PointerMoveGate {
+      id: themePointerGate
+      referenceItem: themeIconGrid
+    }
+
+    GridView {
+      id: themeIconGrid
       width: parent.width
-      height: Style.space(130)
+      readonly property int columns: Math.max(1, Math.floor(width / Style.space(116)))
+      cellWidth: Math.max(Style.space(64), Math.floor(width / columns))
+      cellHeight: Style.space(68)
+      height: cellHeight * 3
       clip: true
-      model: root.themeIcons
-      delegate: Button {
-        required property var modelData
-        width: ListView.view.width
-        text: String(modelData.name)
-        leftAlign: true
-        focusable: true
-        Image {
-          width: Style.space(18)
-          height: Style.space(18)
-          anchors.right: parent.right
-          anchors.rightMargin: Style.space(8)
-          anchors.verticalCenter: parent.verticalCenter
-          asynchronous: true
-          fillMode: Image.PreserveAspectFit
-          source: modelData.path ? ("file://" + encodeURIComponent(String(modelData.path)).replace(/%2F/g, "/")) : ""
+      boundsBehavior: Flickable.StopAtBounds
+      activeFocusOnTab: root.themePickerOpen && root.themeIcons.length > 0
+      model: root.themePickerOpen ? root.themeIcons : []
+
+      Keys.priority: Keys.BeforeItem
+      Keys.onPressed: function(event) {
+        var dir = Util.readingKey(event, false)
+        if (dir === Qt.Key_Left) {
+          root.moveThemeCursor(-1)
+          event.accepted = true
+        } else if (dir === Qt.Key_Right) {
+          root.moveThemeCursor(1)
+          event.accepted = true
+        } else if (event.key === Qt.Key_Up) {
+          root.moveThemeCursor(-themeIconGrid.columns)
+          event.accepted = true
+        } else if (event.key === Qt.Key_Down) {
+          root.moveThemeCursor(themeIconGrid.columns)
+          event.accepted = true
+        } else if (event.key === Qt.Key_Return || event.key === Qt.Key_Enter || event.key === Qt.Key_Space) {
+          if (root.themeCursorIndex >= 0 && root.themeCursorIndex < root.themeIcons.length) {
+            root.selectThemeIcon(root.themeIcons[root.themeCursorIndex].name)
+          }
+          event.accepted = true
         }
-        onClicked: {
-          field.text = String(modelData.name)
-          root.themePickerOpen = false
+      }
+
+      delegate: Item {
+        id: themeCell
+        required property int index
+        required property var modelData
+        width: themeIconGrid.cellWidth
+        height: themeIconGrid.cellHeight
+
+        CursorSurface {
+          id: themeCard
+          anchors.fill: parent
+          anchors.margins: Style.space(2)
+          clip: true
+          bordered: true
+          foreground: Commons.Color.popups.text
+          hasCursor: themeCell.index === root.themeCursorIndex
+          current: themeIconGrid.activeFocus && themeCell.index === root.themeCursorIndex
+          scale: themeCellMouse.pressed ? 0.97 : 1
+
+          Behavior on scale {
+            NumberAnimation {
+              duration: Style.duration(160)
+              easing.type: Easing.Bezier
+              easing.bezierCurve: Style.easeOut
+            }
+          }
+
+          PanelToolTip {
+            visible: root.themePickerOpen && themeCellMouse.containsMouse
+            text: String(themeCell.modelData.name || "").replace(/[\r\n\t\u202A-\u202E\u2066-\u2069]/g, " ")
+          }
+
+          Column {
+            anchors.fill: parent
+            anchors.margins: Style.space(6)
+            spacing: Style.space(4)
+
+            Item {
+              anchors.horizontalCenter: parent.horizontalCenter
+              width: Style.space(28)
+              height: Style.space(28)
+
+              Image {
+                id: themeThumb
+                anchors.fill: parent
+                sourceSize.width: 56
+                sourceSize.height: 56
+                asynchronous: true
+                smooth: true
+                mipmap: true
+                fillMode: Image.PreserveAspectFit
+                source: themeCell.modelData.path ? ("file://" + encodeURIComponent(String(themeCell.modelData.path)).replace(/%2F/g, "/")) : ""
+                visible: status === Image.Ready
+              }
+
+              Text {
+                textFormat: Text.PlainText
+                anchors.centerIn: parent
+                visible: themeThumb.status !== Image.Ready
+                text: "󰀻"
+                color: Commons.Color.popups.text
+                opacity: 0.45
+                font.family: Style.font.family
+                font.pixelSize: Style.space(18)
+              }
+            }
+
+            Text {
+              textFormat: Text.PlainText
+              width: parent.width
+              text: String(themeCell.modelData.name || "").replace(/[\r\n\t\u202A-\u202E\u2066-\u2069]/g, " ")
+              color: Commons.Color.popups.text
+              font.family: Style.font.family
+              font.pixelSize: Style.font.caption
+              horizontalAlignment: Text.AlignHCenter
+              elide: Text.ElideRight
+            }
+          }
+
+          MouseArea {
+            id: themeCellMouse
+            anchors.fill: parent
+            scale: 1 / themeCard.scale
+            hoverEnabled: true
+            cursorShape: Qt.PointingHandCursor
+            onPositionChanged: function(mouse) {
+              if (themePointerGate.moved(themeCell, mouse)) {
+                root.themeCursorIndex = themeCell.index
+              }
+            }
+            onClicked: {
+              root.themeCursorIndex = themeCell.index
+              root.selectThemeIcon(themeCell.modelData.name)
+            }
+          }
         }
       }
     }

@@ -101,9 +101,9 @@ may already have removed a runtime binding, which must be restored at its source
 
 ## Panel Guide
 
-- **Entries**: Search by name, desktop ID, or provenance (`system`, `user`, `browser-managed`, `plugin-created`), and switch between **List** and **Grid** views (with each entry's assigned icon). Badges indicate `hidden`, `managed`, `conflict`, `ambiguous`, or `error`.
+- **Entries**: Search by name, desktop ID, or provenance (`system`, `user`, `browser-managed`, `plugin-created`), filter with the `All` / `User` / `Managed` / `Hidden` / `Issues` chips, and switch between **List** and **Grid** views (with each entry's assigned icon; your view preference is saved under `${XDG_STATE_HOME:-~/.local/state}/oh-my-launch/prefs.json`). Badges indicate `hidden`, `managed`, `conflict`, `ambiguous`, or `error`.
 - **New launcher**: Choose a type (`application`, `command`, `tui`, `script`, `web`, `file`, `folder`). Form fields adapt to the selected type.
-- **Entry details**: Edit `Name`, `Comment`, `Exec`, `Icon` (local file picker, searchable installed theme icons, and `Reset`), working directory (`Path`), and `Terminal`. Access `Hide`/`Unhide`, `Restore`, `Remove`, `Shortcut`, and two-step `Inspect package removal` → `Continue to terminal`.
+- **Entry details**: Edit `Name`, `Comment`, `Exec`, `Icon` (local file picker, searchable visual theme icon grid, and `Reset`), working directory (`Path`), and `Terminal`. Access `Hide`/`Unhide`, `Restore`, `Remove`, `Shortcut`, and two-step `Inspect package removal` → `Continue to terminal`.
 - **Omarchy hide list**: For entries hidden only by Omarchy's packaged list, choose **Create visible copy**. The new user-owned launcher has a different desktop ID, can be removed from the panel, and does not automatically follow changes to the original. Other visibility restrictions are not bypassed.
 - **Shortcuts**: Pick a launcher, type or capture a chord, preview conflicts,
   and assign a free chord. The panel shows existing binding descriptions and
@@ -114,7 +114,7 @@ the Shortcuts tab, then capture or type a chord and select **Assign shortcut**.
 For example, try `SUPER + ALT + L` if the conflict preview shows it is free.
 Source the managed fragment as described above to keep the shortcut after a
 Hyprland restart.
-- **Keyboard**: `Escape` closes the theme icon picker, exits chord capture, returns from subviews to the entry list, or closes the panel; `ConfirmDialog` handles `Left`/`Right`/`Tab`/`Enter`/`Escape`.
+- **Keyboard**: `/` focuses the entry search box; `Up`/`Down`/`Left`/`Right` move the entry cursor across list and grid views and `Enter` opens the selected entry; `Escape` closes the theme icon grid, exits chord capture, returns from subviews to the entry list, clears active search/filters, or closes the panel; `ConfirmDialog` handles `Left`/`Right`/`Tab`/`Enter`/`Escape`.
 
 ---
 
