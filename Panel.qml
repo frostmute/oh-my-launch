@@ -361,6 +361,8 @@ Panel {
             font.family: Style.font.family
             font.pixelSize: Style.font.caption
             wrapMode: Text.Wrap
+            maximumLineCount: 3
+            elide: Text.ElideRight
           }
         }
 
@@ -383,7 +385,7 @@ Panel {
 
         ListView {
           width: parent.width
-          height: Style.space(475)
+          height: Math.max(0, parent.height - y)
           visible: root.mode === "list"
           clip: true
           model: root.filtered
@@ -404,7 +406,7 @@ Panel {
 
         Flickable {
           width: parent.width
-          height: Style.space(490)
+          height: Math.max(0, parent.height - y)
           visible: root.mode === "create" || root.mode === "detail"
           contentWidth: width
           contentHeight: form.implicitHeight
@@ -520,7 +522,7 @@ Panel {
 
         Flickable {
           width: parent.width
-          height: Style.space(490)
+          height: Math.max(0, parent.height - y)
           visible: root.mode === "shortcuts"
           contentWidth: width
           contentHeight: shortcutForm.implicitHeight
