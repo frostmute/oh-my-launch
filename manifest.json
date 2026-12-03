@@ -4,12 +4,12 @@
   "name": "Oh My Launch",
   "version": "0.1.0",
   "author": "frostmute",
-  "description": "Customize entries in the native app launcher",
+  "description": "Customization tool for the native Omarchy App Launcher (not a replacement launcher)",
   "kinds": ["bar-widget"],
   "entryPoints": { "barWidget": "BarWidget.qml" },
   "barWidget": {
     "displayName": "Oh My Launch",
-    "description": "Manage native launcher entries",
+    "description": "Customize native Omarchy App Launcher entries",
     "category": "Tools",
     "allowMultiple": false,
     "defaultSection": "right"
