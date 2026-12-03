@@ -23,10 +23,11 @@ Column {
   }
 
   function previewSource(value) {
-    if (value.startsWith("/") && !value.startsWith("//"))
-      return "file://" + encodeURIComponent(value).replace(/%2F/g, "/")
-    if (/^[A-Za-z0-9_.-]+$/.test(value) && value.indexOf("..") < 0)
-      return Quickshell.iconPath(value, true)
+    var s = String(value || "")
+    if (s.startsWith("/") && !s.startsWith("//"))
+      return "file://" + encodeURIComponent(s).replace(/%2F/g, "/")
+    if (/^[A-Za-z0-9_.-]+$/.test(s) && s.indexOf("..") < 0)
+      return Quickshell.iconPath(s, true)
     return ""
   }
 

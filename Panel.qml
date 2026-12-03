@@ -15,6 +15,7 @@ Panel {
   property var selected: null
   property string statusText: ""
   property string mode: "list"
+  property string entriesView: "list"
   property string pendingAction: ""
   property string requestAction: ""
   property string requestBody: "{}"
@@ -111,6 +112,24 @@ Panel {
     pathField.text = entry.workingDirectory || ""
     terminal.value = entry.terminal ? "yes" : "no"
     mode = "detail"
+  }
+
+  function entryMeta(entry) {
+    if (!entry) return ""
+    var parts = [String(entry.provenance || entry.source || "")]
+    if ((entry.visibilityReasons || []).length) parts.push("hidden")
+    if (entry.managed && !entry.owned) parts.push("conflict")
+    else if (entry.owned) parts.push("managed")
+    if (entry.ambiguous) parts.push("ambiguous")
+    if (entry.error) parts.push("error")
+    return parts.filter(function(part) { return part !== "" }).join("  ·  ")
+  }
+
+  function entrySummary(entry) {
+    if (!entry) return ""
+    var meta = entryMeta(entry)
+    var title = String(entry.name || entry.id || "")
+    return meta ? (title + "  ·  " + meta) : title
   }
 
   function openCreate() {
@@ -376,31 +395,202 @@ Panel {
 
         PanelSeparator { width: parent.width }
 
-        TextField {
-          id: search
+        Row {
           width: parent.width
           visible: root.mode === "list"
-          placeholderText: "Search entries by name, desktop ID, or provenance"
+          spacing: Style.space(6)
+          TextField {
+            id: search
+            anchors.verticalCenter: parent.verticalCenter
+            width: Math.max(0, parent.width - viewModeToggle.implicitWidth - parent.spacing)
+            placeholderText: "Search entries by name, desktop ID, or provenance"
+          }
+          ButtonGroup {
+            id: viewModeToggle
+            anchors.verticalCenter: parent.verticalCenter
+            spacing: Style.space(4)
+            value: root.entriesView
+            options: [
+              { value: "list", label: "List", tooltip: "Show entries as a list" },
+              { value: "grid", label: "Grid", tooltip: "Show entries as a grid with icons" }
+            ]
+            onChanged: function(v) { root.entriesView = v }
+          }
         }
 
         ListView {
+          id: entriesList
           width: parent.width
           height: Math.max(0, parent.height - y)
-          visible: root.mode === "list"
+          visible: root.mode === "list" && root.entriesView === "list"
           clip: true
-          model: root.filtered
+          model: visible ? root.filtered : []
           delegate: Button {
             required property var modelData
             width: ListView.view.width
-            text: String(modelData.name || modelData.id) +
-              "  ·  " + String(modelData.provenance || modelData.source) +
-              ((modelData.visibilityReasons || []).length ? "  ·  hidden" : "") +
-              (modelData.managed && !modelData.owned ? "  ·  conflict" : (modelData.owned ? "  ·  managed" : "")) +
-              (modelData.ambiguous ? "  ·  ambiguous" : "") +
-              (modelData.error ? "  ·  error" : "")
+            text: root.entrySummary(modelData)
             leftAlign: true
             focusable: true
             onClicked: root.choose(modelData)
+          }
+        }
+
+        FontMetrics {
+          id: gridNameMetrics
+          font.family: Style.font.family
+          font.pixelSize: Style.font.body
+        }
+
+        FontMetrics {
+          id: gridMetaMetrics
+          font.family: Style.font.family
+          font.pixelSize: Style.font.caption
+        }
+
+        GridView {
+          id: entriesGrid
+          width: parent.width
+          height: Math.max(0, parent.height - y)
+          visible: root.mode === "list" && root.entriesView === "grid"
+          clip: true
+          boundsBehavior: Flickable.StopAtBounds
+          readonly property int columns: Math.max(1, Math.floor(width / Style.space(165)))
+          cellWidth: Math.max(Style.space(120), Math.floor(width / columns))
+          cellHeight: Math.max(
+            Style.space(110),
+            Style.space(3) * 2 + Style.space(8) * 2 + Style.space(40) + Style.space(6) * 2 +
+            Math.ceil(gridNameMetrics.height) * 2 + Math.ceil(gridMetaMetrics.height) * 2 + Style.space(4)
+          )
+          model: visible ? root.filtered : []
+          delegate: Item {
+            id: gridCell
+            required property var modelData
+            width: entriesGrid.cellWidth
+            height: entriesGrid.cellHeight
+
+            BorderSurface {
+              id: card
+              anchors.fill: parent
+              anchors.margins: Style.space(3)
+              radius: Style.cornerRadius
+              activeFocusOnTab: true
+
+              readonly property bool isHidden: (gridCell.modelData.visibilityReasons || []).length > 0
+              readonly property bool hasIssue: !!gridCell.modelData.error || (!!gridCell.modelData.managed && !gridCell.modelData.owned)
+              readonly property bool hot: cardMouse.containsMouse
+              readonly property bool focused: activeFocus
+
+              color: cardMouse.pressed
+                ? Style.pressedFillFor(Commons.Color.popups.text, Commons.Color.accent)
+                : focused
+                  ? Style.focusFillFor(Commons.Color.popups.text, Commons.Color.accent)
+                  : hot
+                    ? Style.hoverFillFor(Commons.Color.popups.text, Commons.Color.accent)
+                    : Style.normalFillFor(Commons.Color.popups.text, Commons.Color.accent)
+
+              borderSpec: focused
+                ? Border.controlSpec("focus", Commons.Color.popups.text, Commons.Color.accent)
+                : hot
+                  ? Border.controlSpec("hover-cursor", Commons.Color.popups.text, Commons.Color.accent)
+                  : Border.controlSpec("normal", Commons.Color.popups.text, Commons.Color.accent)
+
+              Behavior on color { ColorAnimation { duration: Style.duration(120) } }
+
+              scale: cardMouse.pressed ? 0.97 : 1
+              Behavior on scale {
+                NumberAnimation {
+                  duration: Style.duration(160)
+                  easing.type: Easing.Bezier
+                  easing.bezierCurve: Style.easeOut
+                }
+              }
+
+              Keys.onReturnPressed: root.choose(gridCell.modelData)
+              Keys.onEnterPressed: root.choose(gridCell.modelData)
+              Keys.onSpacePressed: root.choose(gridCell.modelData)
+
+              PanelToolTip {
+                visible: cardMouse.containsMouse
+                text: root.entrySummary(gridCell.modelData)
+              }
+
+              Column {
+                anchors.fill: parent
+                anchors.margins: Style.space(8)
+                spacing: Style.space(6)
+
+                Item {
+                  anchors.horizontalCenter: parent.horizontalCenter
+                  width: Style.space(40)
+                  height: Style.space(40)
+                  opacity: card.isHidden ? 0.55 : 1.0
+
+                  Image {
+                    id: gridIcon
+                    anchors.fill: parent
+                    sourceSize.width: Math.max(64, width * 2)
+                    sourceSize.height: Math.max(64, height * 2)
+                    asynchronous: true
+                    smooth: true
+                    mipmap: true
+                    fillMode: Image.PreserveAspectFit
+                    source: iconField.previewSource(gridCell.modelData.icon)
+                    visible: status === Image.Ready
+                  }
+
+                  Text {
+                    textFormat: Text.PlainText
+                    anchors.centerIn: parent
+                    visible: gridIcon.status !== Image.Ready
+                    text: "󰀻"
+                    color: Commons.Color.popups.text
+                    opacity: 0.45
+                    font.family: Style.font.family
+                    font.pixelSize: Style.space(26)
+                  }
+                }
+
+                Text {
+                  textFormat: Text.PlainText
+                  width: parent.width
+                  text: String(gridCell.modelData.name || gridCell.modelData.id)
+                  color: Commons.Color.popups.text
+                  font.family: Style.font.family
+                  font.pixelSize: Style.font.body
+                  font.bold: true
+                  horizontalAlignment: Text.AlignHCenter
+                  wrapMode: Text.Wrap
+                  maximumLineCount: 2
+                  elide: Text.ElideRight
+                }
+
+                Text {
+                  textFormat: Text.PlainText
+                  width: parent.width
+                  text: root.entryMeta(gridCell.modelData)
+                  color: card.hasIssue ? Commons.Color.urgent : Commons.Color.popups.text
+                  opacity: card.hasIssue ? 0.95 : 0.7
+                  font.family: Style.font.family
+                  font.pixelSize: Style.font.caption
+                  horizontalAlignment: Text.AlignHCenter
+                  wrapMode: Text.Wrap
+                  maximumLineCount: 2
+                  elide: Text.ElideRight
+                }
+              }
+
+              MouseArea {
+                id: cardMouse
+                anchors.fill: parent
+                scale: 1 / card.scale
+                hoverEnabled: true
+                cursorShape: Qt.PointingHandCursor
+                onClicked: {
+                  card.forceActiveFocus()
+                  root.choose(gridCell.modelData)
+                }
+              }
+            }
           }
         }
 

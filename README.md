@@ -101,7 +101,7 @@ may already have removed a runtime binding, which must be restored at its source
 
 ## Panel Guide
 
-- **Entries**: Search by name, desktop ID, or provenance (`system`, `user`, `browser-managed`, `plugin-created`). Badges indicate `hidden`, `managed`, `conflict`, `ambiguous`, or `error`.
+- **Entries**: Search by name, desktop ID, or provenance (`system`, `user`, `browser-managed`, `plugin-created`), and switch between **List** and **Grid** views (with each entry's assigned icon). Badges indicate `hidden`, `managed`, `conflict`, `ambiguous`, or `error`.
 - **New launcher**: Choose a type (`application`, `command`, `tui`, `script`, `web`, `file`, `folder`). Form fields adapt to the selected type.
 - **Entry details**: Edit `Name`, `Comment`, `Exec`, `Icon` (local file picker, searchable installed theme icons, and `Reset`), working directory (`Path`), and `Terminal`. Access `Hide`/`Unhide`, `Restore`, `Remove`, `Shortcut`, and two-step `Inspect package removal` → `Continue to terminal`.
 - **Omarchy hide list**: For entries hidden only by Omarchy's packaged list, choose **Create visible copy**. The new user-owned launcher has a different desktop ID, can be removed from the panel, and does not automatically follow changes to the original. Other visibility restrictions are not bypassed.
