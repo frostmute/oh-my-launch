@@ -19,11 +19,13 @@ Panel {
   property string pendingAction: ""
   property string requestAction: ""
   property string requestBody: "{}"
+  property bool preserveStatusOnRefresh: false
   property var uninstallPreview: null
 
   // Shortcut state
   property string shortcutRequestAction: ""
   property string shortcutRequestBody: "{}"
+  property bool preserveShortcutStatusOnRefresh: false
   property var liveBindings: []
   property var ownedShortcuts: ({})
   property string fragmentPath: ""
@@ -67,16 +69,34 @@ Panel {
       String(b.arg || "").toLowerCase().indexOf(q) >= 0
   })
 
+  function resetTransientState() {
+    confirm.opened = false
+    pendingAction = ""
+    capturingChord = false
+    pendingShortcutChord = ""
+    iconField.closeThemePicker()
+  }
+
+  onOpenedChanged: {
+    if (!opened) resetTransientState()
+  }
+
   function open() {
+    resetTransientState()
+    uninstallPreview = null
+    selected = null
+    mode = "list"
     controller.show()
     refresh()
   }
 
-  function refresh() {
+  function refresh(preserveStatus) {
+    preserveStatusOnRefresh = !!preserveStatus
     invoke("list", {})
   }
 
-  function refreshShortcuts() {
+  function refreshShortcuts(preserveStatus) {
+    preserveShortcutStatusOnRefresh = !!preserveStatus
     invokeShortcut("list", {})
   }
 
@@ -84,7 +104,9 @@ Panel {
     if (backend.running) { statusText = "Please wait for the current operation."; return }
     requestAction = action
     requestBody = JSON.stringify(body)
-    statusText = "Working…"
+    if (!(action === "list" && preserveStatusOnRefresh)) {
+      statusText = "Working…"
+    }
     backend.command = ["python3", decodeURIComponent(String(Qt.resolvedUrl("backend/launcher.py")).replace(/^file:\/\//, "")), action]
     backend.stdinEnabled = true
     backend.running = true
@@ -94,7 +116,9 @@ Panel {
     if (shortcutBackend.running) { statusText = "Please wait for the shortcut operation."; return }
     shortcutRequestAction = action
     shortcutRequestBody = JSON.stringify(Object.assign({ action: action }, body || {}))
-    statusText = "Working…"
+    if (!(action === "list" && preserveShortcutStatusOnRefresh)) {
+      statusText = "Working…"
+    }
     shortcutBackend.command = ["python3", decodeURIComponent(String(Qt.resolvedUrl("backend/shortcuts.py")).replace(/^file:\/\//, ""))]
     shortcutBackend.stdinEnabled = true
     shortcutBackend.running = true
@@ -157,6 +181,10 @@ Panel {
       shortcutEntryPicker.value = entry.id
       shortcutDesktopField.text = entry.id
       shortcutNameField.text = entry.name || entry.id
+    } else {
+      shortcutEntryPicker.value = "@oh-my-launch"
+      shortcutDesktopField.text = "@oh-my-launch"
+      shortcutNameField.text = "Open Oh My Launch"
     }
     mode = "shortcuts"
     refreshShortcuts()
@@ -178,6 +206,7 @@ Panel {
   }
 
   function editEntry() {
+    if (!selected) return
     var fields = {}
     if (nameField.text !== (selected.name || "")) fields.Name = nameField.text
     if (commentField.text !== (selected.comment || "")) fields.Comment = commentField.text
@@ -216,6 +245,8 @@ Panel {
       special[Qt.Key_Tab] = "TAB"
       special[Qt.Key_Backspace] = "BACKSPACE"
       special[Qt.Key_Delete] = "DELETE"
+      special[Qt.Key_Insert] = "INSERT"
+      special[Qt.Key_Print] = "PRINT"
       special[Qt.Key_Left] = "LEFT"
       special[Qt.Key_Right] = "RIGHT"
       special[Qt.Key_Up] = "UP"
@@ -224,6 +255,17 @@ Panel {
       special[Qt.Key_End] = "END"
       special[Qt.Key_PageUp] = "PAGE_UP"
       special[Qt.Key_PageDown] = "PAGE_DOWN"
+      special[Qt.Key_Slash] = "SLASH"
+      special[Qt.Key_Period] = "PERIOD"
+      special[Qt.Key_Comma] = "COMMA"
+      special[Qt.Key_Minus] = "MINUS"
+      special[Qt.Key_Equal] = "EQUAL"
+      special[Qt.Key_Semicolon] = "SEMICOLON"
+      special[Qt.Key_Apostrophe] = "APOSTROPHE"
+      special[Qt.Key_BracketLeft] = "BRACKETLEFT"
+      special[Qt.Key_BracketRight] = "BRACKETRIGHT"
+      special[Qt.Key_Backslash] = "BACKSLASH"
+      special[Qt.Key_QuoteLeft] = "GRAVE"
       keyName = special[event.key] || ""
     }
     if (!keyName) return ""
@@ -239,10 +281,17 @@ Panel {
     onExited: function(code) {
       try {
         var result = JSON.parse(output.text)
-        if (code !== 0 || result.error) { root.statusText = String(result.error || errors.text || "Operation failed"); return }
+        if (code !== 0 || result.error) {
+          root.preserveStatusOnRefresh = false
+          root.statusText = String(result.error || errors.text || "Operation failed")
+          return
+        }
         if (root.requestAction === "list") {
           root.entries = result.entries || []
-          root.statusText = root.entries.length + " entries"
+          if (!root.preserveStatusOnRefresh) {
+            root.statusText = root.entries.length + " entries"
+          }
+          root.preserveStatusOnRefresh = false
         } else if (root.requestAction === "uninstall-preview") {
           root.uninstallPreview = result
           root.statusText = "Package: " + result.package + " · removal preview: " + result.removePackages.join(", ") + ". No software was removed."
@@ -253,9 +302,12 @@ Panel {
           root.statusText = "Saved. Changes appear automatically when the shell rescans desktop entries."
           root.mode = "list"
           root.selected = null
-          Qt.callLater(root.refresh)
+          Qt.callLater(function() { root.refresh(true) })
         }
-      } catch (e) { root.statusText = "Backend error: " + String(errors.text || e) }
+      } catch (e) {
+        root.preserveStatusOnRefresh = false
+        root.statusText = "Backend error: " + String(errors.text || e)
+      }
     }
   }
 
@@ -270,6 +322,7 @@ Panel {
         if (result.fragmentPath !== undefined) root.fragmentPath = String(result.fragmentPath || "")
         if (result.sourced !== undefined) root.fragmentSourced = !!result.sourced
         if (code !== 0 || result.status === "error") {
+          root.preserveShortcutStatusOnRefresh = false
           root.statusText = String(result.message || shortcutErrors.text || "Shortcut operation failed")
           return
         }
@@ -277,7 +330,10 @@ Panel {
           root.liveBindings = result.bindings || []
           root.ownedShortcuts = result.owned || ({})
           root.legacyReplacement = !!result.legacyReplacement
-          root.statusText = root.liveBindings.length + " live bindings · " + Object.keys(root.ownedShortcuts).length + " owned"
+          if (!root.preserveShortcutStatusOnRefresh) {
+            root.statusText = root.liveBindings.length + " live bindings · " + Object.keys(root.ownedShortcuts).length + " owned"
+          }
+          root.preserveShortcutStatusOnRefresh = false
         } else if (root.shortcutRequestAction === "preview") {
           root.pendingConflicts = result.conflicts || []
           root.pendingConflictChord = result.chord || ""
@@ -293,18 +349,22 @@ Panel {
             root.pendingConflicts = []
             root.pendingConflictChord = ""
             root.statusText = "Shortcut " + result.chord + " is active." + (root.fragmentSourced ? "" : " Source fragment in hyprland.lua to persist across reloads.")
-            Qt.callLater(root.refreshShortcuts)
+            Qt.callLater(function() { root.refreshShortcuts(true) })
           }
         } else if (root.shortcutRequestAction === "remove") {
           root.pendingConflicts = []
           root.pendingConflictChord = ""
           root.statusText = "Shortcut " + result.chord + " removed."
-          Qt.callLater(root.refreshShortcuts)
+          Qt.callLater(function() { root.refreshShortcuts(true) })
         } else if (root.shortcutRequestAction === "migrate") {
           root.legacyReplacement = false
-          Qt.callLater(root.refreshShortcuts)
+          root.statusText = "Legacy shortcut replacements suspended."
+          Qt.callLater(function() { root.refreshShortcuts(true) })
         }
-      } catch (e) { root.statusText = "Shortcut backend error: " + String(shortcutErrors.text || e) }
+      } catch (e) {
+        root.preserveShortcutStatusOnRefresh = false
+        root.statusText = "Shortcut backend error: " + String(shortcutErrors.text || e)
+      }
     }
   }
 
@@ -315,7 +375,11 @@ Panel {
     bar: root.bar
     open: root.opened
     yielding: iconField.dialogOpen
-    focusTarget: root.mode === "list" ? search : root.mode === "shortcuts" ? shortcutDesktopField : nameField
+    focusTarget: root.mode === "list"
+      ? search
+      : root.mode === "shortcuts"
+        ? (shortcutDesktopField.visible ? shortcutDesktopField : shortcutNameField)
+        : nameField
     contentWidth: fittedContentWidth(Style.space(680))
     contentHeight: fittedContentHeight(Style.space(650))
 
@@ -324,7 +388,8 @@ Panel {
       Keys.priority: Keys.BeforeItem
       Keys.onPressed: function(event) {
         if (confirm.opened) {
-          if (confirm.handleKey(event)) event.accepted = true
+          confirm.handleKey(event)
+          event.accepted = true
           return
         }
         if (root.capturingChord) {
@@ -635,12 +700,14 @@ Panel {
               value: "application"
               options: ["application", "command", "tui", "script", "web", "file", "folder"]
               onChanged: function(v) {
+                var wasTui = value === "tui"
                 value = v
                 if (v === "tui") terminal.value = "yes"
+                else if (wasTui) terminal.value = "no"
               }
             }
-            TextField { id: nameField; width: parent.width; placeholderText: "Display name" }
-            TextField { id: commentField; width: parent.width; placeholderText: "Comment / description (optional)" }
+            TextField { id: nameField; width: parent.width; enabled: !root.selected || (!root.selected.error && !root.selected.ambiguous); placeholderText: "Display name" }
+            TextField { id: commentField; width: parent.width; enabled: !root.selected || (!root.selected.error && !root.selected.ambiguous); placeholderText: "Comment / description (optional)" }
             TextField {
               id: targetField
               width: parent.width
@@ -662,18 +729,20 @@ Panel {
               font.pixelSize: Style.font.body
               wrapMode: TextEdit.NoWrap
             }
-            TextField { id: execField; width: parent.width; visible: root.mode === "detail"; placeholderText: "Desktop Exec" }
-            IconPicker { id: iconField; width: parent.width }
+            TextField { id: execField; width: parent.width; visible: root.mode === "detail"; enabled: !root.selected || (!root.selected.error && !root.selected.ambiguous); placeholderText: "Desktop Exec" }
+            IconPicker { id: iconField; width: parent.width; enabled: !root.selected || (!root.selected.error && !root.selected.ambiguous) }
             TextField {
               id: pathField
               width: parent.width
               visible: root.mode === "detail" || kind.value === "application" || kind.value === "command" || kind.value === "tui" || kind.value === "script"
+              enabled: !root.selected || (!root.selected.error && !root.selected.ambiguous)
               placeholderText: "Working directory (optional)"
             }
             Dropdown {
               id: terminal
               width: parent.width
               visible: root.mode === "detail" || kind.value === "application" || kind.value === "command" || kind.value === "script"
+              enabled: !root.selected || (!root.selected.error && !root.selected.ambiguous)
               value: "no"
               options: [{value:"no", label:"No terminal"}, {value:"yes", label:"Run in terminal"}]
               onChanged: function(v) { value = v }

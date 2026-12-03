@@ -14,12 +14,14 @@ Column {
   property string originalIcon: ""
   readonly property bool dialogOpen: picker.visible
   property bool themePickerOpen: false
+  property bool rescanQueued: false
   property var themeIcons: []
   property string themeStatus: ""
   spacing: Style.space(4)
 
   function closeThemePicker() {
     themePickerOpen = false
+    rescanQueued = false
   }
 
   function previewSource(value) {
@@ -32,7 +34,11 @@ Column {
   }
 
   function loadThemeIcons() {
-    if (iconProcess.running) return
+    if (iconProcess.running) {
+      rescanQueued = true
+      return
+    }
+    rescanQueued = false
     themeStatus = "Searching installed icons…"
     iconProcess.command = [
       "python3",
@@ -56,12 +62,16 @@ Column {
         var result = JSON.parse(iconOutput.text)
         if (code !== 0 || result.error) {
           root.themeStatus = String(result.error || iconErrors.text || "Icon scan failed")
-          return
+        } else {
+          root.themeIcons = result.icons || []
+          root.themeStatus = root.themeIcons.length + " theme icons"
         }
-        root.themeIcons = result.icons || []
-        root.themeStatus = root.themeIcons.length + " theme icons"
       } catch (e) {
         root.themeStatus = "Icon scan error: " + String(iconErrors.text || e)
+      }
+      if (root.rescanQueued) {
+        root.rescanQueued = false
+        Qt.callLater(root.loadThemeIcons)
       }
     }
   }

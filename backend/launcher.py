@@ -132,7 +132,11 @@ def copy_metadata(source, destination):
     attributes = read_xattrs(source)
     existing = read_xattrs(destination)
     for key in existing.keys() - attributes.keys():
-        os.removexattr(destination, key)
+        try:
+            os.removexattr(destination, key)
+        except OSError as exc:
+            if exc.errno not in (errno.ENOTSUP, errno.EOPNOTSUPP):
+                raise
     for key, value in attributes.items():
         if existing.get(key) != value:
             os.setxattr(destination, key, value)
@@ -140,7 +144,21 @@ def copy_metadata(source, destination):
 
 
 def read_xattrs(fd):
-    return {key: os.getxattr(fd, key) for key in os.listxattr(fd)}
+    try:
+        keys = os.listxattr(fd)
+    except OSError as exc:
+        if exc.errno in (errno.ENOTSUP, errno.EOPNOTSUPP):
+            return {}
+        raise
+    attrs = {}
+    for key in keys:
+        try:
+            attrs[key] = os.getxattr(fd, key)
+        except OSError as exc:
+            if exc.errno in (errno.ENODATA, errno.ENOTSUP, errno.EOPNOTSUPP):
+                continue
+            raise
+    return attrs
 
 
 def same_inode(a, b):
@@ -252,15 +270,18 @@ def xdg():
 def parse(data):
     text = data.decode('utf-8')
     group = None
+    has_desktop_entry = False
     values = {}
     for line in text.splitlines():
         stripped = line.strip()
         if stripped.startswith('[') and stripped.endswith(']'):
             group = stripped[1:-1]
+            if group == 'Desktop Entry':
+                has_desktop_entry = True
         elif group == 'Desktop Entry' and '=' in line and not stripped.startswith('#'):
             key, value = line.split('=', 1)
-            values[key] = value
-    if group is None or '[Desktop Entry]' not in text.splitlines():
+            values.setdefault(key, value)
+    if not has_desktop_entry:
         raise Conflict('Missing Desktop Entry group')
     return values
 
@@ -307,16 +328,17 @@ def edit_text(data, fields):
     found = set()
     result = []
     for line in lines:
-        raw = line.rstrip('\r\n')
-        if raw.startswith('[') and raw.endswith(']'):
+        stripped = line.strip()
+        if stripped.startswith('[') and stripped.endswith(']'):
             if group == 'Desktop Entry':
-                for key in fields.keys() - found:
+                for key in sorted(fields.keys() - found):
                     if fields[key] is not None:
                         result.append(key + '=' + fields[key] + '\n')
                 found.update(fields)
-            group = raw[1:-1]
+            group = stripped[1:-1]
+        raw = line.rstrip('\r\n')
         key = raw.split('=', 1)[0] if '=' in raw else None
-        if group == 'Desktop Entry' and key in fields:
+        if group == 'Desktop Entry' and not stripped.startswith('#') and key in fields:
             if key not in found:
                 if fields[key] is not None:
                     result.append(key + '=' + fields[key] + '\n')
@@ -326,14 +348,19 @@ def edit_text(data, fields):
     if group == 'Desktop Entry':
         if result and not result[-1].endswith(('\n', '\r')):
             result[-1] += '\n'
-        for key in fields.keys() - found:
+        for key in sorted(fields.keys() - found):
             if fields[key] is not None:
                 result.append(key + '=' + fields[key] + '\n')
     return ''.join(result).encode('utf-8')
 
 
-def valid_id(value):
-    if not isinstance(value, str) or not re.fullmatch(r'[A-Za-z0-9_.-]+\.desktop', value) or value.startswith('.'):
+def valid_id(value, strict=False):
+    if not isinstance(value, str) or not value.endswith('.desktop') or value.startswith('.'):
+        raise Conflict('Invalid desktop ID')
+    if strict:
+        if not re.fullmatch(r'[A-Za-z0-9_.-]+\.desktop', value):
+            raise Conflict('Invalid desktop ID')
+    elif '/' in value or '\\' in value or any(ord(c) < 32 or ord(c) == 127 for c in value):
         raise Conflict('Invalid desktop ID')
     return value
 
@@ -359,7 +386,11 @@ def launcher_hides():
     hide_file = Path(os.environ.get('OMARCHY_PATH', '/usr/share/omarchy')) / 'default/omarchy/launcher.hides'
     try:
         hides = read_file(hide_file).decode('utf-8').splitlines()
-        return {line.strip().removesuffix('.desktop') for line in hides}
+        return {
+            line.strip().removesuffix('.desktop')
+            for line in hides
+            if line.strip() and not line.strip().startswith('#')
+        }
     except (OSError, UnicodeError, Conflict):
         return set()
 
@@ -601,7 +632,7 @@ def mutate(req, action):
 
 
 def create(req):
-    ident = valid_id(req.get('id'))
+    ident = valid_id(req.get('id'), strict=True)
     user, _, _ = xdg()
     if ident in discover(only=ident) or state_read(ident):
         raise Conflict('Desktop ID already exists')
@@ -613,9 +644,10 @@ def create(req):
         pass
     else:
         raise Conflict('Destination already exists')
-    name = string_value(req.get('name'))
-    if not name:
+    raw_name = req.get('name')
+    if not isinstance(raw_name, str) or not raw_name.strip():
         raise Conflict('Name is required')
+    name = string_value(raw_name)
     kind = req.get('kind', 'application')
     if kind == 'web':
         argv = ['xdg-open', normalize_web_url(req.get('target'))]
@@ -701,7 +733,13 @@ def original_icon_for(entry, record):
 
 def list_icons(req):
     query = str(req.get('query', '') or '').strip().casefold()
-    limit = min(max(int(req.get('limit', 80) or 80), 1), 200)
+    raw_limit = req.get('limit', 80)
+    if isinstance(raw_limit, bool):
+        raise Conflict('Invalid icon limit')
+    try:
+        limit = min(max(int(80 if raw_limit is None else raw_limit), 1), 200)
+    except (ValueError, TypeError) as exc:
+        raise Conflict('Invalid icon limit') from exc
     home = Path(os.environ.get('HOME', str(Path.home())))
     _, dirs, _ = xdg()
     icon_dirs = [home / '.icons'] + [d / 'icons' for d in dirs]
@@ -717,8 +755,10 @@ def list_icons(req):
             subdirs[:] = sorted(d for d in subdirs if not (Path(root_dir) / d).is_symlink())
             if is_pixmaps:
                 subdirs[:] = []
-            rel = str(Path(root_dir))
-            if not is_pixmaps and '/apps' not in rel and '/devices' not in rel:
+            current = Path(root_dir)
+            rel = str(current)
+            rel_parts = current.relative_to(base).parts
+            if not is_pixmaps and 'apps' not in rel_parts and 'devices' not in rel_parts and current != base:
                 continue
             tier = 0 if ('/Adwaita/' in rel or '/AdwaitaLegacy/' in rel or '/hicolor/' in rel) else (2 if '/HighContrast/' in rel else 1)
             m = size_re.search(rel + '/')

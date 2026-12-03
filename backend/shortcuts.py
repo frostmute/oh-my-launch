@@ -57,10 +57,10 @@ def is_fragment_sourced(fragment_path):
         return False
     stem = Path(fragment_path).stem
     for line in text.splitlines():
-        stripped = line.strip()
-        if stripped.startswith("--"):
+        code = line.split("--", 1)[0].strip()
+        if not code:
             continue
-        if stem in stripped and ("dofile" in stripped or "require" in stripped):
+        if stem in code and re.search(r"\b(?:dofile|require)\b", code):
             return True
     return False
 
@@ -296,7 +296,23 @@ class ShortcutManager:
 
     def set(self, chord, name, desktop_id, replace=False, expected_conflicts=None):
         chord, mask, key = normalize(chord)
-        if not isinstance(name, str) or not name.strip() or not isinstance(desktop_id, str) or not desktop_id or "/" in desktop_id or (desktop_id != "@oh-my-launch" and not desktop_id.endswith(".desktop")):
+        if (
+            not isinstance(name, str)
+            or not name.strip()
+            or not isinstance(desktop_id, str)
+            or not desktop_id.strip()
+            or (
+                desktop_id != "@oh-my-launch"
+                and (
+                    not desktop_id.endswith(".desktop")
+                    or desktop_id != desktop_id.strip()
+                    or desktop_id.startswith(".")
+                    or "/" in desktop_id
+                    or "\\" in desktop_id
+                    or any(ord(c) < 32 or ord(c) == 127 for c in desktop_id)
+                )
+            )
+        ):
             raise ValueError("Provide a name and desktop ID")
         name = name.strip()
         _lua(name)

@@ -529,5 +529,64 @@ class LauncherTests(unittest.TestCase):
         self.assertIn('StartupWMClass=Browser-one', text)
         self.assertIn('StartupWMClass=browser-two', text)
 
+    def test_create_rejects_whitespace_only_name(self):
+        self.call('create', {'id': 'blank.desktop', 'name': '   ', 'kind': 'command', 'argv': ['true']}, ok=False)
+        self.assertFalse((self.user / 'blank.desktop').exists())
+
+    def test_real_desktop_ids_with_spaces_and_plus_can_be_edited(self):
+        src = self.system / 'My App+1.desktop'
+        src.write_text('[Desktop Entry]\nType=Application\nName=My App\nExec=true\n')
+        e = self.entry('My App+1.desktop')
+        self.call('edit', {'id': e['id'], 'token': e['token'], 'fields': {'Name': 'Renamed App'}})
+        self.assertIn('Name=Renamed App', (self.user / 'My App+1.desktop').read_text())
+        self.call('create', {'id': 'bad space.desktop', 'name': 'Bad', 'kind': 'command', 'argv': ['true']}, ok=False)
+
+    def test_parse_and_edit_handle_group_whitespace_comments_and_duplicates(self):
+        src = self.user / 'quirky.desktop'
+        src.write_text('[Desktop Entry] \n# Name=Commented\nType=Application\nName=First\nName=Duplicate\nExec=true\n')
+        e = self.entry('quirky.desktop')
+        self.assertEqual(e['name'], 'First')
+        self.call('edit', {'id': e['id'], 'token': e['token'], 'fields': {'Name': 'Updated', 'Icon': 'app-icon', 'Comment': 'Note'}})
+        text = src.read_text()
+        self.assertIn('# Name=Commented\n', text)
+        self.assertEqual([line for line in text.splitlines() if line.startswith('Name=')], ['Name=Updated'])
+        self.assertLess(text.index('Comment=Note'), text.index('Icon=app-icon'))
+
+    def test_launcher_hides_ignores_blank_and_comment_lines(self):
+        hides = Path(self.temp.name) / 'omarchy/default/omarchy/launcher.hides'
+        hides.parent.mkdir(parents=True)
+        hides.write_text('\n# comment.desktop\n  \nreal-hidden\n')
+        self.env['OMARCHY_PATH'] = str(hides.parents[2])
+        (self.user / '# comment.desktop').write_text('[Desktop Entry]\nType=Application\nName=Comment\nExec=true\n')
+        (self.user / 'real-hidden.desktop').write_text('[Desktop Entry]\nType=Application\nName=Hidden\nExec=true\n')
+        self.assertEqual(self.entry('# comment.desktop')['visibilityReasons'], [])
+        self.assertEqual(self.entry('real-hidden.desktop')['visibilityReasons'], ['Omarchy launcher hide list'])
+
+    def test_atomic_replace_handles_unsupported_xattrs(self):
+        import errno
+        p = self.user / 'xattr.desktop'
+        p.write_text('[Desktop Entry]\nType=Application\nName=Before\nExec=true\n')
+        e = self.entry('xattr.desktop')
+        with patch.dict(os.environ, self.env, clear=True), \
+             patch('backend.launcher.os.listxattr', side_effect=OSError(errno.ENOTSUP, 'unsupported')):
+            launcher.mutate({'id': e['id'], 'token': e['token'], 'fields': {'Name': 'After'}}, 'edit')
+        self.assertIn('Name=After', p.read_text())
+
+    def test_icons_validation_and_path_component_matching(self):
+        self.call('icons', {'limit': True}, ok=False)
+        self.call('icons', {'limit': 'abc'}, ok=False)
+        bogus_parent = Path(self.temp.name) / 'apps-root' / 'user'
+        bogus_icon = bogus_parent / 'icons' / 'hicolor' / 'scalable' / 'actions' / 'action-only.svg'
+        top_icon = bogus_parent / 'icons' / 'top-level.png'
+        for p in (bogus_icon, top_icon):
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text('icon')
+        env = dict(self.env, XDG_DATA_HOME=str(bogus_parent))
+        p = subprocess.run([sys.executable, str(CLI), 'icons'], input=json.dumps({'query': ''}), text=True, capture_output=True, env=env)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        names = [item['name'] for item in json.loads(p.stdout)['icons']]
+        self.assertIn('top-level', names)
+        self.assertNotIn('action-only', names)
+
 if __name__ == '__main__':
     unittest.main()

@@ -251,6 +251,30 @@ class ShortcutsTest(unittest.TestCase):
                 manager.set("SUPER + B", "App", "app.desktop")
             self.assertEqual(target.read_text(), "keep")
 
+    def test_is_fragment_sourced_ignores_lua_comments(self):
+        from backend.shortcuts import is_fragment_sourced
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = Path(tmp)
+            hypr = cfg / "hypr"
+            hypr.mkdir()
+            frag = hypr / "oh-my-launch.lua"
+            (hypr / "hyprland.lua").write_text('bind = 1 -- pcall(dofile, "oh-my-launch.lua")\n')
+            with patch.dict(os.environ, {"XDG_CONFIG_HOME": str(cfg)}):
+                self.assertFalse(is_fragment_sourced(frag))
+                (hypr / "hyprland.lua").write_text('pcall(dofile, "oh-my-launch.lua") -- active\n')
+                self.assertTrue(is_fragment_sourced(frag))
+
+    def test_set_validates_desktop_ids_and_supports_spaces(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "shortcuts.lua"
+            manager = ShortcutManager(path, query=lambda: [], eval_fn=lambda _: "ok", verify=lambda _: True)
+            for bad in (".desktop", " .desktop", "foo/bar.desktop", "foo\\bar.desktop", "bad\nid.desktop"):
+                with self.assertRaises(ValueError):
+                    manager.set("SUPER + A", "Bad", bad)
+            res = manager.set("SUPER + A", "Spaced", "My App.desktop")
+            self.assertEqual(res["status"], "saved")
+            self.assertIn("gtk-launch -- 'My App.desktop'", path.read_text())
+
 
 if __name__ == "__main__":
     unittest.main()
