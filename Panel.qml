@@ -27,6 +27,7 @@ Panel {
   property var ownedShortcuts: ({})
   property string fragmentPath: ""
   property bool fragmentSourced: false
+  property bool legacyReplacement: false
   property var pendingConflicts: []
   property string pendingConflictChord: ""
   property bool capturingChord: false
@@ -51,7 +52,7 @@ Panel {
     for (var i = 0; i < keys.length; i++) {
       var k = keys[i]
       var item = ownedShortcuts[k]
-      list.push({ chord: k, name: item.name, desktop_id: item.desktop_id, replace: !!item.replace })
+      list.push({ chord: k, name: item.name, desktop_id: item.desktop_id, suspended: !!item.suspended })
     }
     return list
   }
@@ -104,7 +105,7 @@ Panel {
     iconField.closeThemePicker()
     nameField.text = entry.name || ""
     commentField.text = entry.comment || ""
-    iconField.originalIcon = entry.originalIcon || entry.icon || ""
+    iconField.originalIcon = typeof entry.originalIcon === "string" ? entry.originalIcon : (entry.icon || "")
     iconField.text = entry.icon || ""
     execField.text = entry.exec || ""
     pathField.text = entry.workingDirectory || ""
@@ -256,6 +257,7 @@ Panel {
         if (root.shortcutRequestAction === "list") {
           root.liveBindings = result.bindings || []
           root.ownedShortcuts = result.owned || ({})
+          root.legacyReplacement = !!result.legacyReplacement
           root.statusText = root.liveBindings.length + " live bindings · " + Object.keys(root.ownedShortcuts).length + " owned"
         } else if (root.shortcutRequestAction === "preview") {
           root.pendingConflicts = result.conflicts || []
@@ -267,7 +269,7 @@ Panel {
           if (result.status === "conflict") {
             root.pendingConflicts = result.conflicts || []
             root.pendingConflictChord = result.chord || ""
-            root.statusText = "Conflict detected on " + root.pendingConflictChord + ". Review the displaced action before replacing."
+            root.statusText = "Conflict detected on " + root.pendingConflictChord + ". Choose an unused chord."
           } else {
             root.pendingConflicts = []
             root.pendingConflictChord = ""
@@ -278,6 +280,9 @@ Panel {
           root.pendingConflicts = []
           root.pendingConflictChord = ""
           root.statusText = "Shortcut " + result.chord + " removed."
+          Qt.callLater(root.refreshShortcuts)
+        } else if (root.shortcutRequestAction === "migrate") {
+          root.legacyReplacement = false
           Qt.callLater(root.refreshShortcuts)
         }
       } catch (e) { root.statusText = "Shortcut backend error: " + String(shortcutErrors.text || e) }
@@ -291,7 +296,7 @@ Panel {
     bar: root.bar
     open: root.opened
     yielding: iconField.dialogOpen
-    focusTarget: search
+    focusTarget: root.mode === "list" ? search : root.mode === "shortcuts" ? shortcutDesktopField : nameField
     contentWidth: fittedContentWidth(Style.space(680))
     contentHeight: fittedContentHeight(Style.space(650))
 
@@ -533,6 +538,13 @@ Panel {
               font.pixelSize: Style.font.caption
             }
 
+            Button {
+              text: "Suspend legacy shortcut replacements"
+              visible: root.legacyReplacement
+              focusable: true
+              onClicked: root.invokeShortcut("migrate", {})
+            }
+
             Dropdown {
               id: shortcutEntryPicker
               width: parent.width
@@ -587,15 +599,6 @@ Panel {
                   desktop_id: shortcutDesktopField.text
                 })
               }
-              Button {
-                text: "Replace conflicting binding"
-                visible: root.pendingConflicts.length > 0 && root.pendingConflictChord !== ""
-                focusable: true
-                onClicked: {
-                  root.pendingAction = "shortcut-replace"
-                  confirm.opened = true
-                }
-              }
             }
 
             Text {
@@ -603,7 +606,7 @@ Panel {
               visible: root.pendingConflicts.length > 0
               textFormat: Text.PlainText
               wrapMode: Text.Wrap
-              text: "Displaced binding(s) on " + root.pendingConflictChord + ":\n" +
+              text: "Existing bindings on " + root.pendingConflictChord + ":\n" +
                 root.pendingConflicts.map(function(c) {
                   return "• " + (c.description || "(no description)") + " — " +
                     (c.opaque ? "opaque Lua action (" + c.dispatcher + ")" : (c.dispatcher + " " + c.arg))
@@ -634,7 +637,8 @@ Panel {
                   anchors.verticalCenter: parent.verticalCenter
                   textFormat: Text.PlainText
                   elide: Text.ElideRight
-                  text: modelData.chord + " → " + modelData.name + " (" + modelData.desktop_id + ")"
+                  text: modelData.chord + " → " + modelData.name + " (" + modelData.desktop_id + ")" +
+                    (modelData.suspended ? " · suspended on reload" : "")
                   color: Commons.Color.popups.text
                   font.family: Style.font.family
                   font.pixelSize: Style.font.caption
@@ -694,11 +698,7 @@ Panel {
         id: confirm
         anchors.fill: parent
         z: 10
-        message: root.pendingAction === "shortcut-replace"
-          ? "Replace existing binding(s) on " + root.pendingConflictChord + "?\nDisplaced: " +
-            root.pendingConflicts.map(function(c) { return (c.description || c.dispatcher) }).join(", ") +
-            "\nNew: " + shortcutNameField.text + " (" + shortcutDesktopField.text + ")"
-          : root.pendingAction === "shortcut-remove"
+        message: root.pendingAction === "shortcut-remove"
           ? "Remove owned shortcut " + root.pendingShortcutChord + "?\nOnly Oh-My-Launch's handle and fragment entry will be removed."
           : root.pendingAction === "uninstall" && root.uninstallPreview
           ? "Open a terminal to remove " + root.uninstallPreview.package + "?\nPreviewed packages: " + root.uninstallPreview.removePackages.join(", ") + "\nReview the actual transaction and confirm or cancel in pacman."
@@ -717,14 +717,6 @@ Panel {
               package: root.uninstallPreview.package,
               removePackages: root.uninstallPreview.removePackages,
               confirmed: true
-            })
-          } else if (root.pendingAction === "shortcut-replace") {
-            root.invokeShortcut("set", {
-              chord: root.pendingConflictChord,
-              name: shortcutNameField.text,
-              desktop_id: shortcutDesktopField.text,
-              replace: true,
-              expected_conflicts: root.pendingConflicts
             })
           } else if (root.pendingAction === "shortcut-remove") {
             root.invokeShortcut("remove", { chord: root.pendingShortcutChord })

@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Local, JSON-in/JSON-out desktop-entry management; never executes entries."""
 import base64
+import ctypes
+import errno
 import fcntl
 import hashlib
 import json
@@ -11,7 +13,12 @@ import secrets
 import stat
 import subprocess
 import sys
-import tempfile
+
+DESKTOP_LIMIT = 4 * 1024 * 1024
+# A pending journal can contain two base64 copies of the original.
+STATE_LIMIT = 16 * 1024 * 1024
+RENAME_NOREPLACE = 1
+RENAME_EXCHANGE = 2
 
 
 class Conflict(Exception):
@@ -20,6 +27,10 @@ class Conflict(Exception):
 
 def digest(data):
     return hashlib.sha256(data).hexdigest()
+
+
+def entry_token(path, data):
+    return digest(os.fsencode(path) + b'\0' + data)
 
 
 def safe_dir(path, create=False):
@@ -42,15 +53,15 @@ def safe_dir(path, create=False):
     return path
 
 
-def read_file(path):
+def read_file(path, limit=DESKTOP_LIMIT):
     fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     try:
         if not stat.S_ISREG(os.fstat(fd).st_mode):
             raise Conflict('Not a regular file: ' + str(path))
         with os.fdopen(fd, 'rb', closefd=False) as f:
-            data = f.read(4 * 1024 * 1024 + 1)
-        if len(data) > 4 * 1024 * 1024:
-            raise Conflict('Desktop file exceeds size limit')
+            data = f.read(limit + 1)
+        if len(data) > limit:
+            raise Conflict('File exceeds size limit: ' + str(path))
         return data
     finally:
         os.close(fd)
@@ -86,8 +97,8 @@ def read_at(fd, name):
         if not stat.S_ISREG(os.fstat(file_fd).st_mode):
             raise Conflict('Not a regular file: ' + name)
         with os.fdopen(file_fd, 'rb', closefd=False) as f:
-            data = f.read(4 * 1024 * 1024 + 1)
-        if len(data) > 4 * 1024 * 1024:
+            data = f.read(STATE_LIMIT + 1)
+        if len(data) > STATE_LIMIT:
             raise Conflict('File exceeds size limit')
         return data
     finally:
@@ -101,21 +112,76 @@ def maybe_read_at(fd, name):
         return None
 
 
+def rename_at(fd, source, destination, flags):
+    # Linux renameat2 preserves the displaced inode as part of the same
+    # operation, so a writer arriving after our last check cannot lose data.
+    libc = ctypes.CDLL(None, use_errno=True)
+    if libc.renameat2(fd, os.fsencode(source), fd, os.fsencode(destination), flags):
+        error = ctypes.get_errno()
+        if error in (errno.ENOSYS, errno.EINVAL, errno.EOPNOTSUPP):
+            raise Conflict('Filesystem does not support safe launcher replacement')
+        raise OSError(error, os.strerror(error), destination)
+
+
+def copy_metadata(source, destination):
+    old = os.fstat(source)
+    new = os.fstat(destination)
+    if (old.st_uid, old.st_gid) != (new.st_uid, new.st_gid):
+        os.fchown(destination, old.st_uid, old.st_gid)
+    os.fchmod(destination, stat.S_IMODE(old.st_mode))
+    attributes = read_xattrs(source)
+    existing = read_xattrs(destination)
+    for key in existing.keys() - attributes.keys():
+        os.removexattr(destination, key)
+    for key, value in attributes.items():
+        if existing.get(key) != value:
+            os.setxattr(destination, key, value)
+    return attributes
+
+
+def read_xattrs(fd):
+    return {key: os.getxattr(fd, key) for key in os.listxattr(fd)}
+
+
+def same_inode(a, b):
+    return (a.st_dev, a.st_ino) == (b.st_dev, b.st_ino)
+
+
+def matches_file(fd, name, before, expected):
+    try:
+        after = os.stat(name, dir_fd=fd, follow_symlinks=False)
+        return (same_inode(after, before)
+                and (after.st_mode, after.st_uid, after.st_gid, after.st_mtime_ns)
+                == (before.st_mode, before.st_uid, before.st_gid, before.st_mtime_ns)
+                and maybe_read_at(fd, name) == expected)
+    except (OSError, Conflict):
+        return False
+
+
 def atomic(path, data, expected=None):
     # Open each directory component without following symlinks. New files use
     # link(2) so a competing creator cannot be overwritten.
     parent_fd = open_dir(path.parent, True)
     temp = '.oh-my-launch-' + secrets.token_hex(16)
     made = False
+    old_fd = None
     try:
         if maybe_read_at(parent_fd, path.name) != expected:
             raise Conflict('File changed since it was read: ' + str(path))
+        if expected is not None:
+            old_fd = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent_fd)
+            old_stat = os.fstat(old_fd)
+            if not stat.S_ISREG(old_stat.st_mode):
+                raise Conflict('File changed during write: ' + str(path))
         fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=parent_fd)
         made = True
         with os.fdopen(fd, 'wb') as f:
             f.write(data)
             f.flush()
+            if old_fd is not None:
+                old_attributes = copy_metadata(old_fd, f.fileno())
             os.fsync(f.fileno())
+            new_stat = os.fstat(f.fileno())
         if maybe_read_at(parent_fd, path.name) != expected:
             raise Conflict('File changed during write: ' + str(path))
         if expected is None:
@@ -125,12 +191,53 @@ def atomic(path, data, expected=None):
                 raise Conflict('Destination appeared during write: ' + str(path))
             os.unlink(temp, dir_fd=parent_fd)
         else:
-            os.replace(temp, path.name, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
+            rename_at(parent_fd, temp, path.name, RENAME_EXCHANGE)
+            # From here temp holds the displaced file. Keep it on any error
+            # unless we can prove it was expected or that we restored it.
+            made = False
+            try:
+                if matches_file(parent_fd, temp, old_stat, expected) and read_xattrs(old_fd) == old_attributes:
+                    os.unlink(temp, dir_fd=parent_fd)
+                else:
+                    if matches_file(parent_fd, path.name, new_stat, data):
+                        rename_at(parent_fd, temp, path.name, RENAME_EXCHANGE)
+                        # A second racing writer may now be at temp. Keep it
+                        # unless it is still the inode and bytes we installed.
+                        if matches_file(parent_fd, temp, new_stat, data):
+                            os.unlink(temp, dir_fd=parent_fd)
+                    raise Conflict('File changed during replacement: ' + str(path))
+            except (OSError, Conflict) as exc:
+                os.fsync(parent_fd)
+                backup = path.with_name(temp)
+                raise Conflict(f'File changed during replacement: {path}. If present, recover the displaced file from {backup}.') from exc
         made = False
         os.fsync(parent_fd)
     finally:
         if made:
             os.unlink(temp, dir_fd=parent_fd)
+        if old_fd is not None:
+            os.close(old_fd)
+        os.close(parent_fd)
+
+
+def remove_checked(path, expected):
+    parent_fd = open_dir(path.parent)
+    backup = '.oh-my-launch-' + secrets.token_hex(16)
+    try:
+        before = os.stat(path.name, dir_fd=parent_fd, follow_symlinks=False)
+        if maybe_read_at(parent_fd, path.name) != expected:
+            raise Conflict('File changed during removal: ' + str(path))
+        rename_at(parent_fd, path.name, backup, RENAME_NOREPLACE)
+        try:
+            if not matches_file(parent_fd, backup, before, expected):
+                rename_at(parent_fd, backup, path.name, RENAME_NOREPLACE)
+                raise Conflict('File changed during removal: ' + str(path))
+            os.unlink(backup, dir_fd=parent_fd)
+        except (OSError, Conflict) as exc:
+            raise Conflict(f'File changed during removal: {path}. If present, recover the displaced file from {path.with_name(backup)}.') from exc
+        finally:
+            os.fsync(parent_fd)
+    finally:
         os.close(parent_fd)
 
 
@@ -231,31 +338,37 @@ def valid_id(value):
     return value
 
 
-def visibility(values, ident):
+def visibility(values, ident, desktops, hides):
     reasons = []
     if values.get('Hidden', '').lower() == 'true':
         reasons.append('Hidden=true')
     if values.get('NoDisplay', '').lower() == 'true':
         reasons.append('NoDisplay=true')
-    desktops = set(filter(None, os.environ.get('XDG_CURRENT_DESKTOP', '').split(':')))
     only = set(filter(None, values.get('OnlyShowIn', '').split(';')))
     exclude = set(filter(None, values.get('NotShowIn', '').split(';')))
     if only and not only.intersection(desktops):
         reasons.append('OnlyShowIn excludes current desktop')
     if exclude.intersection(desktops):
         reasons.append('NotShowIn excludes current desktop')
-    hide_file = Path(os.environ.get('OMARCHY_PATH', '/usr/share/omarchy')) / 'default/omarchy/launcher.hides'
-    try:
-        hides = read_file(hide_file).decode('utf-8').splitlines()
-        if ident.removesuffix('.desktop') in {line.strip().removesuffix('.desktop') for line in hides}:
-            reasons.append('Omarchy launcher hide list')
-    except (OSError, UnicodeError, Conflict):
-        pass
+    if ident.removesuffix('.desktop') in hides:
+        reasons.append('Omarchy launcher hide list')
     return reasons
 
 
-def discover():
-    user, dirs, state = xdg()
+def launcher_hides():
+    hide_file = Path(os.environ.get('OMARCHY_PATH', '/usr/share/omarchy')) / 'default/omarchy/launcher.hides'
+    try:
+        hides = read_file(hide_file).decode('utf-8').splitlines()
+        return {line.strip().removesuffix('.desktop') for line in hides}
+    except (OSError, UnicodeError, Conflict):
+        return set()
+
+
+def discover(only=None):
+    user, dirs, _ = xdg()
+    hides = launcher_hides()
+    desktops = set(filter(None, ':'.join(os.environ.get(key, '') for key in
+        ('XDG_CURRENT_DESKTOP', 'XDG_SESSION_DESKTOP', 'DESKTOP_SESSION')).split(':')))
     entries = {}
     for index, base in enumerate(dirs):
         appdir = base / 'applications'
@@ -272,17 +385,20 @@ def discover():
                 if name.endswith('.desktop'):
                     path = Path(root) / name
                     ident = str(path.relative_to(appdir)).replace('/', '-')
-                    candidates.append((ident, path))
+                    if only is None or ident == only:
+                        candidates.append((ident, path))
         for ident, path in sorted(candidates):
-            try:
-                data = read_file(path)
-            except (OSError, Conflict):
-                continue
             error = ''
+            data = None
+            values = {}
             try:
+                if path.is_symlink():
+                    error = 'Symlinked desktop entry is read-only'
+                    data = read_file(path.resolve(strict=True))
+                else:
+                    data = read_file(path)
                 values = parse(data)
-            except (UnicodeError, Conflict) as exc:
-                values = {}
+            except (OSError, UnicodeError, RuntimeError, Conflict) as exc:
                 error = str(exc)
             record = {'id': ident, 'path': str(path), 'source': 'user' if index == 0 else 'system',
                       'name': unescape(values.get('Name', ident)), 'icon': unescape(values.get('Icon', '')),
@@ -292,9 +408,10 @@ def discover():
                       'noDisplay': values.get('NoDisplay', '').lower() == 'true',
                       'onlyShowIn': values.get('OnlyShowIn', ''), 'notShowIn': values.get('NotShowIn', ''),
                       'terminal': values.get('Terminal', '').lower() == 'true', 'workingDirectory': unescape(values.get('Path', '')),
-                      'token': digest(str(path).encode() + b'\0' + data), 'lower': [], 'ambiguous': False, '_rank': index,
+                      'token': entry_token(path, data) if data is not None else None,
+                      'lower': [], 'ambiguous': False, '_rank': index,
                       'overridePath': str(path if index == 0 else user / ident), 'error': error,
-                      'visibilityReasons': visibility(values, ident),
+                      'visibilityReasons': visibility(values, ident, desktops, hides),
                       'provenance': 'browser-managed' if index == 0 and (ident.startswith('chrome-') or any(k.startswith('X-Google-Chrome') for k in values)) else ('user' if index == 0 else 'system')}
             if ident in entries:
                 entries[ident]['lower'].append(str(path))
@@ -313,7 +430,7 @@ def state_path(ident):
 
 def state_read(ident):
     try:
-        record = json.loads(read_file(state_path(ident)))
+        record = json.loads(read_file(state_path(ident), STATE_LIMIT))
     except FileNotFoundError:
         return None
     if not record.get('pending'):
@@ -336,44 +453,45 @@ def state_read(ident):
 
 def state_write(ident, obj):
     path = state_path(ident)
+    data = json.dumps(obj, ensure_ascii=False).encode()
+    if len(data) > STATE_LIMIT:
+        raise Conflict('Recovery journal exceeds size limit')
     try:
-        old = read_file(path)
+        old = read_file(path, STATE_LIMIT)
     except FileNotFoundError:
         old = None
-    atomic(path, json.dumps(obj, ensure_ascii=False).encode(), old)
+    atomic(path, data, old)
+    return data
 
 
 def transaction(ident, target, current, updated, prior, following):
     """Journal both outcomes before touching the target; recovery is read-only."""
+    if updated is not None and len(updated) > DESKTOP_LIMIT:
+        raise Conflict('Updated launcher would exceed the desktop file size limit')
     before = digest(current) if current is not None else None
     after = digest(updated) if updated is not None else None
     journal = {'pending': True, 'target': str(target), 'before': before,
                'after': after, 'prior': prior, 'next': following}
-    state_write(ident, journal)
+    journal_bytes = state_write(ident, journal)
     if updated is None:
-        parent_fd = open_dir(target.parent, False)
-        try:
-            if maybe_read_at(parent_fd, target.name) != current:
-                raise Conflict('File changed during removal: ' + str(target))
-            os.unlink(target.name, dir_fd=parent_fd)
-            os.fsync(parent_fd)
-        finally:
-            os.close(parent_fd)
+        remove_checked(target, current)
     else:
         atomic(target, updated, current)
     if following is None:
-        state_path(ident).unlink(missing_ok=True)
+        remove_checked(state_path(ident), journal_bytes)
     else:
-        state_write(ident, following)
+        atomic(state_path(ident), json.dumps(following, ensure_ascii=False).encode(), journal_bytes)
 
 
 def request_entry(req):
     ident = valid_id(req.get('id'))
-    entry = discover().get(ident)
+    entry = discover(only=ident).get(ident)
     if not entry:
         raise Conflict('Desktop entry no longer exists')
     if entry['ambiguous']:
         raise Conflict('Multiple entries have the same desktop ID at the same priority; resolve the collision first')
+    if entry['error']:
+        raise Conflict(entry['error'])
     if req.get('token') != entry['token']:
         raise Conflict('Desktop entry changed; refresh and review it again')
     return ident, entry
@@ -410,7 +528,12 @@ def mutate(req, action):
     record = state_read(ident)
     if record and (record['target'] != str(target) or current is None or digest(current) != record['written']):
         raise Conflict('Plugin-managed file changed externally; recovery requires manual review')
-    source = current if current is not None else read_file(Path(entry['path']))
+    source_path = Path(entry['path'])
+    if entry['source'] == 'system' and current is not None:
+        raise Conflict('A user override appeared; refresh and review it again')
+    source = current if entry['source'] == 'user' else read_file(source_path)
+    if source is None or entry_token(source_path, source) != entry['token']:
+        raise Conflict('Desktop entry changed; refresh and review it again')
     if action == 'restore':
         if not record:
             raise Conflict('No plugin changes to restore')
@@ -464,7 +587,7 @@ def mutate(req, action):
 def create(req):
     ident = valid_id(req.get('id'))
     user, _, _ = xdg()
-    if ident in discover() or state_read(ident):
+    if ident in discover(only=ident) or state_read(ident):
         raise Conflict('Desktop ID already exists')
     target = user / ident
     safe_dir(user, True)
@@ -553,11 +676,11 @@ def original_icon_for(entry, record):
     try:
         if record and record.get('original') is not None:
             return unescape(parse(base64.b64decode(record['original'])).get('Icon', ''))
-        if record and entry.get('lower'):
+        if record and not record.get('created') and entry.get('lower'):
             return unescape(parse(read_file(Path(entry['lower'][0]))).get('Icon', ''))
     except (Conflict, OSError, UnicodeError, ValueError):
-        return ''
-    return ''
+        return None
+    return None
 
 
 def list_icons(req):
@@ -619,7 +742,7 @@ def main():
         for ident, entry in entries.items():
             try:
                 record = state_read(ident)
-                entry['owned'] = bool(record and record.get('target') == entry['path'] and record.get('written') == digest(read_file(Path(entry['path']))))
+                entry['owned'] = bool(record and not entry['error'] and record.get('target') == entry['path'] and record.get('written') == digest(read_file(Path(entry['path']))))
                 entry['managed'] = bool(record)
                 if entry['owned'] and record.get('created'):
                     entry['provenance'] = 'plugin-created'

@@ -28,7 +28,12 @@ Unknown selectors fail. A successful `ui` or `all` run verifies manifest schema 
 
 ## Verified Checks (2026-12-02)
 
-- `./tests/check`: **passed** (25 tests in `tests/test_launcher.py`, 9 tests in `tests/test_shortcuts.py`, `omarchy plugin validate .`, and QML `PlainText` check).
+- `./tests/check` runs launcher and shortcut regressions, Omarchy manifest
+  validation, and the QML plain-text check.
+- The shortcut safety fix was exercised through the backend CLI in a disposable
+  nested Hyprland 0.57.2 session. Assigning an occupied chord preserved its
+  dynamic binding, and assigning, updating, and removing a free chord preserved
+  unrelated static and dynamic bindings.
 - `omarchy-agent-look-plugin /home/frost/Projects/oh-my-launch` and `--set previewOpen=true`: **passed** (rendered `27x26` widget with zero QML errors or warnings).
 - Live read-only backend probes on Hyprland `0.57.2`:
   - `python3 backend/launcher.py list`: **passed** (discovered 135 entries: 96 system, 24 user, 15 browser-managed; 0 parse errors).
@@ -52,9 +57,9 @@ the results. Check both the management panel and the **native launcher**:
    a command, a Bash script, and a file and a folder. Include a target and an
    argument containing spaces. Verify that a file opens through its associated
    application and that inspecting an entry does not run it.
-4. Assign a nonessential shortcut, check its action in Hyprland, and remove it.
-   Attempt a conflict and check that the displaced action is shown before any
-   approved replacement. Verify unrelated bindings after reload.
+4. Assign a nonessential shortcut, check its action in Hyprland, update it, and
+   remove it. Try to assign an occupied chord. The existing action should be
+   shown and remain active. Verify unrelated runtime bindings throughout.
 5. Test a browser-managed launcher with a disposable browser profile. Regenerate
    it and check whether an edit persists or is reported as a conflict.
 6. Repeat discovery and visibility checks with a non-default `XDG_DATA_HOME`.

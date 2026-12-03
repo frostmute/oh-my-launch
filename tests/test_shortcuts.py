@@ -1,5 +1,7 @@
 import json
+import hashlib
 import os
+import re
 import shutil
 import subprocess
 import tempfile
@@ -48,7 +50,8 @@ class ShortcutsTest(unittest.TestCase):
             bindings = [{"modmask": 64, "key": "E", "description": "Files", "dispatcher": "HL.Dispatcher(exec_cmd)", "arg": "42", "submap": ""},
                         {"modmask": 64, "key": "B", "description": "Browser", "submap": ""}]
             req = json.dumps({"action": "preview", "chord": "super + e", "fragment_path": str(frag)})
-            with patch("sys.stdin", StringIO(req)), patch("sys.stdout", output), patch("backend.shortcuts.query_bindings", return_value=bindings):
+            with patch("backend.shortcuts.default_fragment_path", return_value=frag), \
+                 patch("sys.stdin", StringIO(req)), patch("sys.stdout", output), patch("backend.shortcuts.query_bindings", return_value=bindings):
                 self.assertEqual(main(), 0)
             res = json.loads(output.getvalue())
             self.assertEqual(len(res["conflicts"]), 1)
@@ -65,12 +68,14 @@ class ShortcutsTest(unittest.TestCase):
             def fake_eval(code):
                 eval_calls.append(code)
                 if "hl.bind" in code:
-                    live.append({"modmask": 64, "key": "A", "description": "App", "dispatcher": "HL.Dispatcher(exec_cmd)", "arg": "7", "submap": ""})
+                    description = re.search(r'description = "([^"]+)"', code).group(1)
+                    live.append({"modmask": 64, "key": "A", "description": description, "dispatcher": "HL.Dispatcher(exec_cmd)", "arg": "7", "submap": ""})
                 elif ":unbind()" in code:
                     live.clear()
                 return "ok"
 
-            with patch("backend.shortcuts.query_bindings", side_effect=lambda: list(live)), \
+            with patch("backend.shortcuts.default_fragment_path", return_value=frag), \
+                 patch("backend.shortcuts.query_bindings", side_effect=lambda: list(live)), \
                  patch("backend.shortcuts.eval_lua", side_effect=fake_eval), \
                  patch("backend.shortcuts.reload_config", side_effect=AssertionError("reload must not run")):
                 out1 = StringIO()
@@ -95,7 +100,7 @@ class ShortcutsTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "shortcuts.lua"
             manager = ShortcutManager(path, query=lambda: [], reload=lambda: True, eval_fn=None)
-            with self.assertRaisesRegex(RuntimeError, "not active"):
+            with self.assertRaisesRegex(RuntimeError, "verify"):
                 manager.set("SUPER + A", "App", "app.desktop")
             self.assertFalse(path.exists())
 
@@ -108,20 +113,85 @@ class ShortcutsTest(unittest.TestCase):
             self.assertEqual(result["conflicts"][0]["arg"], "old")
             self.assertFalse(path.exists())
 
-    def test_approved_replacement_and_removal(self):
+    def test_approved_replacement_refuses_to_drop_foreign_binding(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "shortcuts.lua"
             conflict = {"modmask": 65, "key": "E", "dispatcher": "exec", "arg": "old", "submap": ""}
             eval_calls = []
             manager = ShortcutManager(path, query=lambda: [conflict], eval_fn=lambda code: eval_calls.append(code) or "ok", verify=lambda bindings: True)
             result = manager.set("shift + super + e", "Editor", "editor.desktop", replace=True, expected_conflicts=[conflict])
-            self.assertEqual(result["status"], "saved")
+            self.assertEqual(result["status"], "conflict")
             self.assertEqual(len(result["conflicts"]), 1)
-            self.assertIn('_oml_bind("SHIFT + SUPER + E"', path.read_text())
-            self.assertIn('hl.unbind("SHIFT + SUPER + E")', eval_calls[0])
-            manager.remove("SUPER + SHIFT + E")
-            self.assertNotIn('"SHIFT + SUPER + E"', path.read_text())
-            self.assertIn(":unbind()", eval_calls[1])
+            self.assertFalse(path.exists())
+            self.assertEqual(eval_calls, [])
+
+    def test_legacy_replacement_is_never_rendered_as_chord_unbind(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            manager = ShortcutManager(Path(tmp) / "shortcuts.lua")
+            source = manager._render_fragment({
+                "SUPER + E": {"desktop_id": "editor.desktop", "name": "Editor", "replace": True}
+            })
+            self.assertNotIn("hl.unbind", source)
+            self.assertNotIn("editor.desktop", source)
+
+    def test_legacy_migration_scrubs_fragment_without_touching_live_bindings(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "shortcuts.lua"
+            source = 'hl.unbind("SUPER + E")\n'
+            path.write_text(source)
+            manager = ShortcutManager(path, query=lambda: self.fail("unexpected live query"),
+                                      eval_fn=lambda _: self.fail("unexpected runtime edit"))
+            manager.state.write_text(json.dumps({
+                "sha256": hashlib.sha256(source.encode()).hexdigest(),
+                "bindings": {"SUPER + E": {"desktop_id": "editor.desktop", "name": "Editor", "replace": True}},
+            }))
+            self.assertEqual(manager.migrate()["status"], "migrated")
+            self.assertNotIn("hl.unbind", path.read_text())
+            self.assertEqual(manager.owned(), {"SUPER + E": {"desktop_id": "editor.desktop", "name": "Editor", "suspended": True}})
+            self.assertEqual(manager.migrate()["status"], "current")
+
+    def test_same_description_does_not_identify_unrelated_lua_binding(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "shortcuts.lua"
+            foreign = {"modmask": 64, "key": "A", "description": "App",
+                       "dispatcher": "HL.Dispatcher(exec_cmd)", "arg": "42", "submap": ""}
+            manager = ShortcutManager(path, query=lambda: [foreign], eval_fn=lambda _: "ok")
+            item = {"desktop_id": "app.desktop", "name": "App"}
+            self.assertFalse(manager._verify_active({"SUPER + A": item}))
+            self.assertEqual(manager._conflicts_for(64, "A", item), [foreign])
+
+    def test_cli_rejects_writes_outside_the_managed_fragment(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            frag = Path(tmp) / "outside.lua"
+            output = StringIO()
+            request = {"action": "set", "chord": "SUPER + A", "name": "App",
+                       "desktop_id": "app.desktop", "fragment_path": str(frag)}
+            with patch.dict(os.environ, {"XDG_CONFIG_HOME": tmp}), \
+                 patch("sys.stdin", StringIO(json.dumps(request))), patch("sys.stdout", output), \
+                 patch("backend.shortcuts.query_bindings", return_value=[]), patch("backend.shortcuts.eval_lua") as evaluate:
+                self.assertEqual(main(), 1)
+            self.assertIn("managed fragment", json.loads(output.getvalue())["message"])
+            self.assertFalse(frag.exists())
+            evaluate.assert_not_called()
+
+    def test_removal_reports_if_owned_binding_remains_active(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "shortcuts.lua"
+            live = []
+
+            def evaluate(code):
+                if not live:
+                    live.append({"modmask": 64, "key": "A",
+                                 "description": re.search(r'description = "([^"]+)"', code).group(1),
+                                 "dispatcher": "HL.Dispatcher(exec_cmd)", "arg": "7", "submap": ""})
+                return "ok"
+
+            manager = ShortcutManager(path, query=lambda: list(live), eval_fn=evaluate)
+            manager.set("SUPER + A", "App", "app.desktop")
+            before = path.read_bytes(), manager.state.read_bytes()
+            with self.assertRaisesRegex(RuntimeError, "verify"):
+                manager.remove("SUPER + A")
+            self.assertEqual(before, (path.read_bytes(), manager.state.read_bytes()))
 
     def test_changed_conflict_requires_new_approval(self):
         with tempfile.TemporaryDirectory() as tmp:

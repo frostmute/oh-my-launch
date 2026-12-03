@@ -12,6 +12,13 @@ The nested config bound `SUPER + A` with description `Static` and loaded a tempo
 
 For Lua bindings, the live JSON reported `HL.Dispatcher(exec_cmd)` and an opaque numeric `arg`, rather than the command itself. `omarchy-menu-keybindings` reconstructs some actions by running the user's Lua config under stubs; that is not a complete or passive provenance check for arbitrary dynamic bindings.
 
-These observations led to the current design in `backend/shortcuts.py`: applying unconflicted or explicitly approved bindings with runtime `hyprctl eval`, retaining handles in `_G.__oml_binds[chord]`, and persisting them in an owned Lua fragment (`~/.config/hypr/oh-my-launch.lua`) avoids `hyprctl reload` (preserving unrelated dynamic bindings) and permits targeted `:unbind()` removal. Live `list` and `preview` queries enrich opaque `HL.Dispatcher(...)` bindings with `opaque: true` so the UI never guesses hidden actions. Isolated unit tests verify runtime handle management, conflict approval, rollback, and Lua syntax (`luac -p`); interactive live-session activation remains part of the manual acceptance checklist in `docs/TESTING.md`.
+The plugin uses `hyprctl eval` for free or plugin-owned chords and retains
+handles in `_G.__oml_binds[chord]`. Each new registration carries a unique
+marker for verifying the live binding. Removing a shortcut calls `:unbind()`
+on its handle without reloading Hyprland. A chord used by somebody else stays
+read-only because the plugin cannot reconstruct its opaque action. The migration
+command suspends legacy replacements in the generated fragment without touching
+the running bindings. Isolated tests cover conflicts, owned handles, rollback,
+migration, and generated Lua syntax.
 
 To reproduce safely, start a separate nested Hyprland process using a temporary HOME and a minimal `--config` with a static `hl.bind` and a `dofile` fragment. Identify its newly created IPC signature and pass that signature explicitly to every `hyprctl` invocation. Do not run the reload or `eval` probes against the primary session. Terminate only the nested process after collecting results. A headless attempt in this environment failed because no `/dev/dri` render device was exposed; the nested Wayland backend worked.

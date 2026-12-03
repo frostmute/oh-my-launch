@@ -5,6 +5,9 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import call as mock_call, patch
+
+from backend import launcher
 
 CLI = Path(__file__).resolve().parents[1] / 'backend' / 'launcher.py'
 
@@ -27,6 +30,132 @@ class LauncherTests(unittest.TestCase):
         return json.loads(p.stdout)
     def entry(self, id):
         return next(e for e in self.call('list')['entries'] if e['id'] == id)
+
+    def test_edit_refuses_external_change_between_discovery_and_write(self):
+        original = b'[Desktop Entry]\nType=Application\nName=Before\nExec=true\n'
+        for parent in (self.user, self.system):
+            with self.subTest(parent=parent):
+                path = parent / (parent.parent.name + '.desktop')
+                path.write_bytes(original)
+                entry = self.entry(path.name)
+                external = original.replace(b'Before', b'External edit')
+                read_target = launcher.target_and_original
+
+                def concurrent_edit(*args):
+                    path.write_bytes(external)
+                    return read_target(*args)
+
+                with patch.dict(os.environ, self.env, clear=True), patch.object(launcher, 'target_and_original', concurrent_edit):
+                    with self.assertRaisesRegex(launcher.Conflict, 'changed'):
+                        launcher.mutate({'id': path.name, 'token': entry['token'], 'fields': {'Name': 'Plugin edit'}}, 'edit')
+                self.assertEqual(path.read_bytes(), external)
+                if parent == self.system:
+                    self.assertFalse((self.user / path.name).exists())
+
+    def test_large_launcher_journal_remains_restorable_after_two_edits(self):
+        path = self.user / 'large.desktop'
+        original = b'[Desktop Entry]\nType=Application\nName=Original\nExec=true\nComment=' + b'x' * 3_200_000 + b'\n'
+        path.write_bytes(original)
+        for name in ('First edit', 'Second edit'):
+            entry = self.entry(path.name)
+            self.call('edit', {'id': path.name, 'token': entry['token'], 'fields': {'Name': name}})
+        entry = self.entry(path.name)
+        self.assertTrue(entry['owned'])
+        self.call('restore', {'id': path.name, 'token': entry['token']})
+        self.assertEqual(path.read_bytes(), original)
+
+    def test_final_write_race_preserves_external_bytes(self):
+        for action, checks in (('edit', 2), ('remove', 1)):
+            with self.subTest(action=action):
+                ident = action + '.desktop'
+                self.call('create', {'id': ident, 'name': 'Original', 'argv': ['true']})
+                path = self.user / ident
+                entry = self.entry(ident)
+                external = path.read_bytes().replace(b'Original', b'External')
+                read_at = launcher.maybe_read_at
+                reads = 0
+
+                def external_edit(fd, name):
+                    nonlocal reads
+                    result = read_at(fd, name)
+                    if name == ident:
+                        reads += 1
+                        if reads == checks:
+                            staged = path.with_suffix('.tmp')
+                            staged.write_bytes(external)
+                            staged.replace(path)
+                    return result
+
+                body = {'id': ident, 'token': entry['token'], 'fields': {'Name': 'Plugin edit'}}
+                with patch.dict(os.environ, self.env, clear=True), patch.object(launcher, 'maybe_read_at', external_edit):
+                    with self.assertRaisesRegex(launcher.Conflict, 'changed'):
+                        launcher.mutate(body, action)
+                self.assertEqual(path.read_bytes(), external)
+
+    def test_restore_preserves_existing_mode_and_extended_attributes(self):
+        path = self.user / 'shared.desktop'
+        original = b'[Desktop Entry]\nType=Application\nName=Shared\nExec=true\n'
+        path.write_bytes(original)
+        path.chmod(0o640)
+        os.setxattr(path, 'user.oh-my-launch-test', b'metadata')
+        self.call('hide', {'id': path.name, 'token': self.entry(path.name)['token']})
+        self.assertEqual(path.stat().st_mode & 0o777, 0o640)
+        self.call('restore', {'id': path.name, 'token': self.entry(path.name)['token']})
+        self.assertEqual(path.read_bytes(), original)
+        self.assertEqual(path.stat().st_mode & 0o777, 0o640)
+        self.assertEqual(os.getxattr(path, 'user.oh-my-launch-test'), b'metadata')
+
+    def test_symlinked_user_entry_shadows_lower_and_is_read_only(self):
+        target = Path(self.temp.name) / 'exported.desktop'
+        target.write_text('[Desktop Entry]\nType=Application\nName=Exported\nExec=true\n')
+        (self.user / 'demo.desktop').symlink_to(target)
+        (self.system / 'demo.desktop').write_text('[Desktop Entry]\nType=Application\nName=System\nExec=true\n')
+        entry = self.entry('demo.desktop')
+        self.assertEqual(entry['name'], 'Exported')
+        self.assertEqual(entry['source'], 'user')
+        self.assertEqual(entry['lower'], [str(self.system / 'demo.desktop')])
+        self.call('hide', {'id': entry['id'], 'token': entry['token']}, ok=False)
+        self.assertTrue((self.user / 'demo.desktop').is_symlink())
+        self.assertNotIn('Hidden=true', target.read_text())
+
+    def test_hide_rules_loaded_once_per_scan_and_refreshed_next_scan(self):
+        hides = Path(self.temp.name) / 'omarchy/default/omarchy/launcher.hides'
+        hides.parent.mkdir(parents=True)
+        hides.write_text('one.desktop\n')
+        for ident in ('one.desktop', 'two.desktop'):
+            (self.user / ident).write_text('[Desktop Entry]\nType=Application\nName=Demo\nExec=true\n')
+        env = {**self.env, 'OMARCHY_PATH': str(hides.parents[2])}
+        with patch.dict(os.environ, env, clear=True), patch.object(launcher, 'read_file', wraps=launcher.read_file) as reader:
+            first = launcher.discover()
+            self.assertEqual(reader.call_args_list.count(mock_call(hides)), 1)
+            hides.write_text('two.desktop\n')
+            second = launcher.discover()
+        self.assertIn('Omarchy launcher hide list', first['one.desktop']['visibilityReasons'])
+        self.assertNotIn('Omarchy launcher hide list', second['one.desktop']['visibilityReasons'])
+        self.assertIn('Omarchy launcher hide list', second['two.desktop']['visibilityReasons'])
+
+    def test_lookup_reads_only_matching_desktop_id_and_its_lower_layers(self):
+        same_id = self.user / 'tools-demo.desktop'
+        nested = self.system / 'tools' / 'demo.desktop'
+        unrelated = self.system / 'unrelated.desktop'
+        nested.parent.mkdir()
+        for path in (same_id, nested, unrelated):
+            path.write_text('[Desktop Entry]\nType=Application\nName=Demo\nExec=true\n')
+        with patch.dict(os.environ, self.env, clear=True), patch.object(launcher, 'read_file', wraps=launcher.read_file) as reader:
+            result = launcher.discover(only=same_id.name)
+        self.assertEqual(set(result), {same_id.name})
+        self.assertEqual(result[same_id.name]['lower'], [str(nested)])
+        self.assertNotIn(mock_call(unrelated), reader.call_args_list)
+
+    def test_original_icon_distinguishes_absent_icon_from_untracked_reset(self):
+        path = self.user / 'no-icon.desktop'
+        path.write_text('[Desktop Entry]\nType=Application\nName=No icon\nExec=true\n')
+        self.assertIsNone(self.entry(path.name)['originalIcon'])
+        self.call('edit', {'id': path.name, 'token': self.entry(path.name)['token'], 'fields': {'Icon': 'folder'}})
+        entry = self.entry(path.name)
+        self.assertEqual(entry['originalIcon'], '')
+        self.call('edit', {'id': path.name, 'token': entry['token'], 'fields': {'Icon': entry['originalIcon']}})
+        self.assertNotIn('Icon=', path.read_text())
     def test_nested_override_preserves_actions_and_restore(self):
         source = self.system / 'tools' / 'thing.desktop'
         source.parent.mkdir()

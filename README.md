@@ -29,9 +29,10 @@ behind it:
   value.
 - **Separate Hide, Unhide, Restore, Remove, and Uninstall** so each action has
   explicit scope, clear target previews, and distinct confirmations.
-- **Manage global Hyprland shortcuts** with conflict detection, explicit
-  replacement approval, handle-tracked runtime activation (`hyprctl eval`), and
-  an owned Lua fragment (`~/.config/hypr/oh-my-launch.lua`).
+- **Manage global Hyprland shortcuts** with conflict previews, handle-tracked
+  runtime activation (`hyprctl eval`), and an owned Lua fragment
+  (`~/.config/hypr/oh-my-launch.lua`). Assign a chord that is free or already
+  belongs to this plugin.
 
 ---
 
@@ -41,10 +42,10 @@ behind it:
 | --- | --- |
 | **System files** | Never edits `/usr/share/applications` or `/usr/share/omarchy`. Customizes system entries via user-level overrides with the same effective desktop ID (including nested paths such as `tools-thing.desktop`). |
 | **Preservation** | Keeps localized keys (`Name[fr]`), `[Desktop Action ...]` sections, `StartupWMClass`, and unrelated keys intact across edits. |
-| **Atomic, journaled state** | Uses `O_NOFOLLOW` directory walks, `link(2)`/`os.replace`, `flock`, and a before/after journal under `${XDG_STATE_HOME:-~/.local/state}/oh-my-launch`. Interrupted writes reconcile cleanly; external edits or regenerated browser entries are surfaced as conflicts rather than overwritten. |
+| **Atomic, journaled state** | Uses directory descriptors, no-clobber creation, Linux `renameat2`, and a before/after journal under `${XDG_STATE_HOME:-~/.local/state}/oh-my-launch`. Replacements preserve existing permissions and extended attributes. Symlinked entries are visible for inspection and read-only. |
 | **Hide vs. Remove vs. Uninstall** | `Hide`/`Unhide` toggles `Hidden=true` while preserving `NoDisplay`, `OnlyShowIn`, `NotShowIn`, and Omarchy `launcher.hides`. `Remove` is restricted to `plugin-created` entries and never deletes shared icons or scripts. `Uninstall` runs a read-only `pacman -Qqo`/`-Rp` preview and launches an interactive `pacman -R` terminal (`sudo`, never `--noconfirm`) only after explicit confirmation. |
 | **Hyprland shortcuts** | Activates and removes owned shortcuts at runtime via `_G.__oml_binds` handles (`hyprctl eval`) without running `hyprctl reload`, preserving unrelated dynamic bindings. Never rewrites `~/.config/hypr/hyprland.lua`. |
-| **UI & execution safety** | Never executes an entry to inspect it. Every dynamic `Text` sink uses `textFormat: Text.PlainText`, and `ConfirmDialog` previews exact targets and displaced actions. |
+| **UI & execution safety** | Entry inspection reads metadata. Dynamic `Text` sinks use `textFormat: Text.PlainText`, and confirmation dialogs show exact targets before mutation. |
 
 ---
 
@@ -90,6 +91,12 @@ pcall(dofile, os.getenv("HOME") .. "/.config/hypr/oh-my-launch.lua")
 
 The **Shortcuts** tab in the panel reports whether your fragment is currently sourced.
 
+If you previously used **Replace conflicting binding**, click **Suspend legacy
+shortcut replacements** in **Shortcuts** before reloading Hyprland. This rewrites
+the managed fragment and suspends those entries on future reloads. Remove the
+old shortcut from the panel or assign the launcher a free chord. A prior version
+may already have removed a runtime binding, which must be restored at its source.
+
 ---
 
 ## Panel Guide
@@ -97,7 +104,9 @@ The **Shortcuts** tab in the panel reports whether your fragment is currently so
 - **Entries**: Search by name, desktop ID, or provenance (`system`, `user`, `browser-managed`, `plugin-created`). Badges indicate `hidden`, `managed`, `conflict`, `ambiguous`, or `error`.
 - **New launcher**: Choose a type (`application`, `command`, `tui`, `script`, `web`, `file`, `folder`). Form fields adapt to the selected type.
 - **Entry details**: Edit `Name`, `Comment`, `Exec`, `Icon` (local file picker, searchable installed theme icons, and `Reset`), working directory (`Path`), and `Terminal`. Access `Hide`/`Unhide`, `Restore`, `Remove`, `Shortcut`, and two-step `Inspect package removal` → `Continue to terminal`.
-- **Shortcuts**: Pick any launcher entry, type or capture a key chord (`Capture key`), preview conflicts (showing displaced descriptions and opaque Lua indicators), explicitly confirm replacements, remove owned handles, and search live Hyprland bindings.
+- **Shortcuts**: Pick a launcher, type or capture a chord, preview conflicts,
+  and assign a free chord. The panel shows existing binding descriptions and
+  lets you update or remove plugin-owned shortcuts.
 - **Keyboard**: `Escape` closes the theme icon picker, exits chord capture, returns from subviews to the entry list, or closes the panel; `ConfirmDialog` handles `Left`/`Right`/`Tab`/`Enter`/`Escape`.
 
 ---
@@ -105,6 +114,10 @@ The **Shortcuts** tab in the panel reports whether your fragment is currently so
 ## Recovery & Known Limitations
 
 - **State & conflict recovery**: Original file bytes, target paths, and SHA-256 hashes are stored in `${XDG_STATE_HOME:-~/.local/state}/oh-my-launch` (and `${XDG_CONFIG_HOME:-~/.config}/hypr/oh-my-launch.lua.json` for shortcuts). If a managed file is edited externally or regenerated by Chrome, Oh-My-Launch refuses destructive mutation and reports a conflict for manual review.
+- **Concurrent replacement**: Keep any `.oh-my-launch-*` recovery file named
+  in a conflict message. If another writer prevented automatic rollback, the
+  displaced file is retained beside the launcher. Compare it with the current
+  entry and journal before resolving the conflict.
 - **Restore scope**: `Restore` reverts all recorded plugin changes to an entry back to its stored `original` state (or removes a user override of a system entry).
 - **Non-default `XDG_DATA_HOME`**: Omarchy's own supplementary scanner (`desktop-entries.sh`) checks `$HOME/.local/share/applications` directly rather than `$XDG_DATA_HOME/applications`. Standard XDG discovery and Oh-My-Launch follow `$XDG_DATA_HOME`, so non-default `XDG_DATA_HOME` setups may see differences in Omarchy's hidden-entry scan.
 - **Opaque Lua bindings**: Hyprland 0.57 `hyprctl -j binds` reports Lua dispatchers as `HL.Dispatcher(...)` with a numeric `arg`. Oh-My-Launch surfaces the binding's `description` and marks the underlying action as opaque rather than guessing.
@@ -113,7 +126,8 @@ The **Shortcuts** tab in the panel reports whether your fragment is currently so
 
 ## Testing & Documentation
 
-- Run `./tests/check` for all automated checks (25 launcher tests, 9 shortcut tests, `omarchy plugin validate .`, and QML `PlainText` verification).
+- Run `./tests/check` for the launcher and shortcut regression tests, Omarchy
+  manifest validation, and QML plain-text checks.
 - See [docs/TESTING.md](docs/TESTING.md) for test selectors, verified checks, and the live desktop acceptance checklist.
 - See [docs/HYPRLAND-EXPERIMENTS.md](docs/HYPRLAND-EXPERIMENTS.md) for Hyprland 0.57 Lua binding & reload observations.
 - See [docs/decisions/001-launcher-customizer.md](docs/decisions/001-launcher-customizer.md) and [DEVELOPMENT-PLAN.md](DEVELOPMENT-PLAN.md) for the approved architecture and plan.
